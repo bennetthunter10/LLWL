@@ -31,6 +31,8 @@ REPO=$(cd -- "$HERE/.." && pwd)
 MACHINE=${LLWL_TEST_MACHINE:-llwl-test}
 LAB=${1:-}
 KEEP=${2:-}
+SELFTEST=${LLWL_SELFTEST:-}
+SELFTEST_FIRED=0
 
 [[ -n $LAB ]] || { echo "usage: $0 <lab-name> [--keep]" >&2; exit 2; }
 [[ -d $REPO/exercises/$LAB ]] || { echo "no such lab: $LAB" >&2; exit 2; }
@@ -50,9 +52,107 @@ VM() { orb -m "$MACHINE" "$@"; }
 # "simplify" this into `-u root`.
 VM_ROOT() { orb -m "$MACHINE" sudo -- "$@"; }
 
-fatal() { printf '\033[31mFAIL\033[0m  %s\n' "$1" >&2; exit 1; }
 info() { printf '\033[33mNOTE\033[0m  %s\n' "$1"; }
 step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
+
+# fatal() means something different in selftest mode, where a FAIL is the
+# result we are hoping for. See the selftest section immediately below; the
+# ordinary case is the last two lines.
+fatal() {
+	printf '\033[31mFAIL\033[0m  %s\n' "$1" >&2
+	if [[ -n $SELFTEST ]]; then
+		if ((SELFTEST_FIRED)); then
+			printf '\n\033[32mSELFTEST PASS\033[0m  the harness noticed sabotage "%s" -- the FAIL above is the point\n' "$SELFTEST"
+			exit 0
+		fi
+		# The run died before the damage was done, so it failed for some
+		# unrelated reason and tells us nothing about what the harness can
+		# see. Exit 2, not 1: "inconclusive" must not read as "not caught".
+		printf '\n\033[31mSELFTEST INCONCLUSIVE\033[0m  died before sabotage "%s" was applied\n' "$SELFTEST" >&2
+		exit 2
+	fi
+	exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Testing the test.
+#
+# An assertion nobody has watched fail is an assertion nobody has tested. Most
+# of this script's assertions have only ever been seen green, which is exactly
+# the state in which a test quietly stops testing -- a glob that matches
+# nothing, a comparison against an empty string. So the script can damage the
+# machine on purpose, at a named point, and the run then passes ONLY if the
+# damage is noticed:
+#
+#     LLWL_SELFTEST=leak-unit tools/vmtest.sh lab2
+#
+# Exit 0 means the harness caught it; exit 1 means the whole lifecycle went
+# green with the damage in place, and whatever assertion should have caught it
+# is blind. Exit 2 means the run broke before the sabotage was applied.
+#
+# Format: name|fire point|what it does.
+SELFTEST_CATALOGUE=(
+	'leak-unit|after-teardown|leave a dangling enablement symlink in /etc/systemd/system/multi-user.target.wants/, the way a teardown that removes a unit file but forgets to run systemctl disable does'
+)
+
+selftest_usage() {
+	echo "known sabotages:" >&2
+	local entry name fire desc
+	for entry in "${SELFTEST_CATALOGUE[@]}"; do
+		IFS='|' read -r name fire desc <<<"$entry"
+		printf '  %-12s fires %-16s %s\n' "$name" "$fire" "$desc" >&2
+	done
+}
+
+if [[ -n $SELFTEST ]]; then
+	# A typo must not silently turn selftesting off and hand back a green run.
+	known=0
+	for entry in "${SELFTEST_CATALOGUE[@]}"; do
+		if [[ ${entry%%|*} == "$SELFTEST" ]]; then known=1; fi
+	done
+	if ((!known)); then
+		echo "unknown LLWL_SELFTEST sabotage: $SELFTEST" >&2
+		selftest_usage
+		exit 2
+	fi
+fi
+
+# Sabotage damages a machine that other runs will reuse, so it is always undone
+# -- including on the FAIL path, which is the path a successful selftest takes.
+selftest_cleanup() {
+	[[ -n $SELFTEST ]] || return 0
+	VM_ROOT rm -f /etc/systemd/system/multi-user.target.wants/llwl-selftest-ghost.service >/dev/null 2>&1 || true
+}
+trap selftest_cleanup EXIT
+
+fire_sabotage() {
+	case $1 in
+	leak-unit)
+		# Dangling on purpose: the unit file is gone, as teardown intends,
+		# and only the enablement symlink survives. systemd reports this as
+		# a broken symlink at the next daemon-reload.
+		VM_ROOT mkdir -p /etc/systemd/system/multi-user.target.wants
+		VM_ROOT ln -sf /etc/systemd/system/llwl-selftest-ghost.service \
+			/etc/systemd/system/multi-user.target.wants/llwl-selftest-ghost.service
+		;;
+	*) fatal "sabotage $1 is in the catalogue but has no implementation" ;;
+	esac
+}
+
+# Called at each named fire point. A no-op unless that is where the selected
+# sabotage wants to happen.
+sabotage() {
+	[[ -n $SELFTEST ]] || return 0
+	local entry name fire desc
+	for entry in "${SELFTEST_CATALOGUE[@]}"; do
+		IFS='|' read -r name fire desc <<<"$entry"
+		[[ $name == "$SELFTEST" && $fire == "$1" ]] || continue
+		step "SELFTEST: applying sabotage $name"
+		info "$desc"
+		fire_sabotage "$name"
+		SELFTEST_FIRED=1
+	done
+}
 
 # ---------------------------------------------------------------------------
 # What "leaves nothing behind" is actually measured over.
@@ -100,6 +200,12 @@ printf '      %s\n' "${LEFTOVER_GLOBS[@]}"
 echo
 echo "  NOT measured -- a lab can leak any of this and still be called well-formed:"
 printf '      %s\n' "${UNMEASURED[@]}"
+
+if [[ -n $SELFTEST ]]; then
+	echo
+	info "SELFTEST MODE: sabotage \"$SELFTEST\" will be applied during this run."
+	info "This run passes only if the harness NOTICES it. A green lifecycle is a failure."
+fi
 
 # Create the machine on first use. A real VM is required (not a container)
 # because the labs need systemd as PID 1.
@@ -219,6 +325,7 @@ expect_check_failure "setup.sh did not reset a solved lab back to broken"
 
 step "5. teardown must leave nothing behind"
 VM_ROOT "$LAB_DIR/teardown.sh" || fatal "teardown.sh exited non-zero"
+sabotage after-teardown
 
 groups_final=$(db_names group)
 
@@ -278,4 +385,13 @@ step "6. the learner's sudo still works"
 VM sudo -n true || fatal "sudo is broken on the test machine after this lab ran"
 
 [[ $KEEP == --keep ]] || VM rm -rf /tmp/llwl
+
+# Reaching here under selftest is the bad outcome: every assertion ran with the
+# damage in place and none of them minded.
+if [[ -n $SELFTEST ]]; then
+	((SELFTEST_FIRED)) || fatal "sabotage \"$SELFTEST\" never fired -- its fire point was never reached"
+	printf '\n\033[31mSELFTEST FAIL\033[0m  the lifecycle went green with sabotage "%s" applied: nothing here can see that damage\n' "$SELFTEST" >&2
+	exit 1
+fi
+
 printf '\n\033[32mPASS\033[0m  %s is well-formed, as measured by the sources listed at the top of this run\n' "$LAB"
