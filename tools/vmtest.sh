@@ -169,6 +169,11 @@ LEFTOVER_GLOBS=(
 	'/var/lib/llwl-*'
 	'/home/llwl*'
 	'/etc/systemd/system/llwl-*'
+	# One level down catches .wants/ and .requires/ enablement symlinks in
+	# any target, and drop-ins under a unit's .d/ directory, without having
+	# to enumerate which target or which unit. A lab-owned name is still
+	# the thing being matched, so this cannot reach anything else.
+	'/etc/systemd/system/*/llwl-*'
 	'/etc/sudoers.d/llwl-*'
 )
 
@@ -178,7 +183,6 @@ LEFTOVER_GLOBS=(
 # stops the PASS at the end meaning more than it has earned, and it is the
 # to-do list for making it mean more.
 UNMEASURED=(
-	'systemd enablement symlinks (.../multi-user.target.wants/llwl-*): the unit glob above does not reach them'
 	'unit state: a lab-planted unit left running, failed or masked'
 	'group membership granted to accounts that already existed'
 	'what a sudoers drop-in grants: only the presence of /etc/sudoers.d/llwl-* is seen, never its contents'
