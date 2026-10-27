@@ -15,6 +15,23 @@ A lab is well-formed when it plants cleanly, fails its own checker afterwards, g
 leaving behind nothing the harness knows how to look for. Run it before opening a PR that adds
 or changes a lab.
 
+### Sources and snapshots
+
+Every kind of state the harness can see is one line of the `SOURCES` registry at the top of
+`vmtest.sh`, as `name|command`. The command runs inside the machine and prints one name per line.
+Nothing else names a source: the banner prints the registry, `snapshot` walks it, and the
+assertions read the files it writes — so a source the banner advertises is necessarily one the run
+actually took. **Teaching the harness to see a new kind of state is adding a line there**, plus a
+sabotage proving the new assertion can fail.
+
+Each source is captured at four moments — `pre`, `post-setup`, `post-solution`, `final` — into a
+temporary directory, one file per moment per source, alongside the derived sets the assertions
+compare (`derived.lab-groups`, `derived.unexpected-users`, and so on). Files rather than variables
+because macOS ships bash 3.2 and has no associative arrays, and because the directory outlives the
+run. It is kept when you pass `--keep` **and whenever the run exits non-zero**, since a red run is
+exactly when somebody wants the whole derivation rather than the one line that failed. The path is
+printed at the end.
+
 That last clause is deliberately weaker than "without a trace". The leftover verdict is computed
 over a fixed list of sources — two name databases and a handful of path globs — and every run
 prints that list, along with the kinds of state it cannot see, before it starts. Read the banner

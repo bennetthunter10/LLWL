@@ -93,6 +93,8 @@ fatal() {
 # Format: name|fire point|what it does.
 SELFTEST_CATALOGUE=(
 	'leak-unit|after-teardown|leave a dangling enablement symlink in /etc/systemd/system/multi-user.target.wants/, the way a teardown that removes a unit file but forgets to run systemctl disable does'
+	'leak-group|after-teardown|leave a group behind, which only the group set difference can catch: no path glob covers the group database'
+	'leak-account|after-teardown|leave an account behind whose name does NOT begin with llwl, so the leftover sweep cannot see it and only the passwd set difference can'
 )
 
 selftest_usage() {
@@ -122,8 +124,9 @@ fi
 selftest_cleanup() {
 	[[ -n $SELFTEST ]] || return 0
 	VM_ROOT rm -f /etc/systemd/system/multi-user.target.wants/llwl-selftest-ghost.service >/dev/null 2>&1 || true
+	VM_ROOT groupdel llwl-selftest-ghost >/dev/null 2>&1 || true
+	VM_ROOT userdel --force --remove selftestghost >/dev/null 2>&1 || true
 }
-trap selftest_cleanup EXIT
 
 fire_sabotage() {
 	case $1 in
@@ -134,6 +137,15 @@ fire_sabotage() {
 		VM_ROOT mkdir -p /etc/systemd/system/multi-user.target.wants
 		VM_ROOT ln -sf /etc/systemd/system/llwl-selftest-ghost.service \
 			/etc/systemd/system/multi-user.target.wants/llwl-selftest-ghost.service
+		;;
+	leak-group)
+		VM_ROOT groupadd llwl-selftest-ghost
+		;;
+	leak-account)
+		# --no-user-group on purpose. With a private group the leak would be
+		# caught by the group difference first, and this sabotage is here to
+		# make the passwd difference prove itself on its own.
+		VM_ROOT useradd --no-create-home --no-user-group --gid nogroup selftestghost
 		;;
 	*) fatal "sabotage $1 is in the catalogue but has no implementation" ;;
 	esac
@@ -153,6 +165,70 @@ sabotage() {
 		SELFTEST_FIRED=1
 	done
 }
+
+# ---------------------------------------------------------------------------
+# The source registry.
+#
+# One entry per kind of state this harness can see, as "name|command". The
+# command runs inside the machine and prints one name per line; the pipeline
+# runs there rather than out here because the host's cut is BSD and has no
+# long flags.
+#
+# This array is the only place a source is named. The banner prints it,
+# snapshot() walks it, and every assertion reads the files it produces -- so a
+# source the banner advertises is necessarily one the run actually took, and
+# teaching the harness to see a new kind of state is adding a line here.
+SOURCES=(
+	'group|getent group | cut --delimiter=: --fields=1'
+	'passwd|getent passwd | cut --delimiter=: --fields=1'
+)
+
+source_names() {
+	local entry
+	for entry in "${SOURCES[@]}"; do echo "${entry%%|*}"; done
+}
+
+# Snapshots are files rather than variables for two reasons. macOS ships bash
+# 3.2, which has no associative arrays, so "every source at every moment"
+# cannot be a map; and a directory of files outlives the run, which is what
+# makes --keep worth anything when a run goes red.
+TMPROOT=${TMPDIR:-/tmp}
+SNAPDIR=$(mktemp -d "${TMPROOT%/}/llwl-vmtest.XXXXXX")
+
+cleanup() {
+	local status=$?
+	selftest_cleanup
+	# A red run is exactly when somebody wants the evidence, so keep it then
+	# too, not only when asked.
+	if [[ $KEEP == --keep ]] || ((status != 0)); then
+		printf '\nsnapshots and derived sets kept in %s\n' "$SNAPDIR" >&2
+	else
+		rm -rf "$SNAPDIR"
+	fi
+}
+trap cleanup EXIT
+
+# snapshot <moment> -- record every source as it stands right now.
+snapshot() {
+	local moment=$1 entry name cmd
+	for entry in "${SOURCES[@]}"; do
+		name=${entry%%|*}
+		cmd=${entry#*|}
+		VM bash -c "$cmd" >"$SNAPDIR/$moment.$name"
+	done
+}
+
+# snap <moment> <source> -- the path of one snapshot file.
+snap() { printf '%s' "$SNAPDIR/$1.$2"; }
+
+# Set operations over those files, each reading two files and printing the
+# result for the caller to redirect into a derived file of its own.
+#
+# grep, not comm: comm needs both inputs sorted in the same locale, and the
+# VM's sort and the host's disagree about names like _ssh, which once made an
+# ordinary system group look like a leak. Do not "simplify" this back to comm.
+only_in_second() { grep --invert-match --line-regexp --fixed-strings --file="$1" -- "$2" || true; }
+in_both() { grep --line-regexp --fixed-strings --file="$1" -- "$2" || true; }
 
 # ---------------------------------------------------------------------------
 # What "leaves nothing behind" is actually measured over.
@@ -193,11 +269,8 @@ UNMEASURED=(
 )
 
 step "what this run measures"
-# "group" and "passwd" are two literals here, not a list the code below reads:
-# db_names is still called with a literal argument at each snapshot. Making
-# this the single source of truth is the next harness change; until then these
-# two names are kept in step with those calls by hand.
-echo "  name databases, compared before and after:  group  passwd"
+echo "  these sources, compared before and after:"
+source_names | sed 's/^/      /'
 echo "  accounts whose name begins with llwl"
 echo "  paths that must not exist once teardown has run:"
 printf '      %s\n' "${LEFTOVER_GLOBS[@]}"
@@ -236,19 +309,11 @@ VM find "/tmp/llwl/exercises/$LAB/solutions" -name '*.sh' -exec chmod +x {} +
 LAB_DIR=/tmp/llwl/exercises/$LAB
 
 # Who owns which mess. teardown.sh promises to remove what setup.sh created and
-# nothing else, so the harness measures exactly that: names present before and
-# after setup.sh are the lab's; names that turn up later are the learner's (here,
-# the reference solution's) and teardown deliberately leaves the groups among
-# them alone. The pipelines run inside the machine because the host's cut is
-# BSD and has no long flags.
-#
-# The set operations use grep, not comm: comm needs both inputs sorted in the
-# same locale, and the VM's sort and the host's disagree about names like _ssh,
-# which made an ordinary system group look like a leak. Do not "simplify" this
-# back to comm.
-db_names() { VM bash -c "getent $1 | cut --delimiter=: --fields=1"; }
-only_in_second() { grep --invert-match --line-regexp --fixed-strings --file=<(printf '%s\n' "$1") <<<"$2" || true; }
-in_both() { grep --line-regexp --fixed-strings --file=<(printf '%s\n' "$1") <<<"$2" || true; }
+# nothing else, so the harness measures exactly that: names present in the
+# "pre" and "post-setup" snapshots are the lab's; names that turn up later are
+# the learner's (here, the reference solution's) and teardown deliberately
+# leaves the groups among them alone. The snapshots and the set operations are
+# the registry's, defined at the top of this script.
 
 # A "nothing leaked" verdict is only worth something if the machine started with
 # nothing to leak: anything llwl* that is already here would sit in the "before"
@@ -280,14 +345,12 @@ else
 fi
 ! grep --quiet 'COULD NOT' <<<"$removed" || fatal "could not clear the machine; fix it by hand and re-run"
 
-groups_pre=$(db_names group)
-users_pre=$(db_names passwd)
+snapshot pre
 
 step "1. plant"
 VM_ROOT "$LAB_DIR/setup.sh" || fatal "setup.sh failed on a fresh machine"
-groups_post_setup=$(db_names group)
-users_post_setup=$(db_names passwd)
-lab_groups=$(only_in_second "$groups_pre" "$groups_post_setup")
+snapshot post-setup
+only_in_second "$(snap pre group)" "$(snap post-setup group)" >"$SNAPDIR/derived.lab-groups"
 
 # A FAIL token at the START of a result line, not the word anywhere in the
 # output: a PASS line whose message happens to contain "FAIL" satisfies a
@@ -319,8 +382,9 @@ VM_ROOT "$LAB_DIR/solutions/bennett.sh" || fatal "solutions/bennett.sh exited no
 # What the solution created is the learner's. Accounts it made take their
 # private group with them when deleted, so teardown owes a clean-up of those
 # (see step 5); any other group is the learner's own design and is left alone.
-learner_groups=$(only_in_second "$groups_post_setup" "$(db_names group)")
-learner_users=$(only_in_second "$users_post_setup" "$(db_names passwd)")
+snapshot post-solution
+only_in_second "$(snap post-setup group)" "$(snap post-solution group)" >"$SNAPDIR/derived.learner-groups"
+only_in_second "$(snap post-setup passwd)" "$(snap post-solution passwd)" >"$SNAPDIR/derived.learner-users"
 VM bash -c "cd $LAB_DIR && ./check.sh" || fatal "check.sh still fails after bennett.sh"
 
 step "4. re-planting a SOLVED lab must break it again"
@@ -331,21 +395,21 @@ step "5. teardown must leave nothing behind"
 VM_ROOT "$LAB_DIR/teardown.sh" || fatal "teardown.sh exited non-zero"
 sabotage after-teardown
 
-groups_final=$(db_names group)
+snapshot final
 
 # What teardown promises: no group that setup.sh created survives it.
-lab_survivors=$(in_both "$lab_groups" "$groups_final")
-if [[ -n $lab_survivors ]]; then
-	printf '%s\n' "$lab_survivors"
+in_both "$SNAPDIR/derived.lab-groups" "$(snap final group)" >"$SNAPDIR/derived.lab-survivors"
+if [[ -s $SNAPDIR/derived.lab-survivors ]]; then
+	cat "$SNAPDIR/derived.lab-survivors"
 	fatal "teardown left the above groups behind, and setup.sh created them"
 fi
 
 # The private group of an account the learner made goes with the account: userdel
 # removes it, and teardown deletes the account. A survivor means teardown broke
 # that, even though the group itself is not setup.sh's.
-account_groups=$(in_both "$learner_users" "$groups_final")
-if [[ -n $account_groups ]]; then
-	printf '%s\n' "$account_groups"
+in_both "$SNAPDIR/derived.learner-users" "$(snap final group)" >"$SNAPDIR/derived.account-groups"
+if [[ -s $SNAPDIR/derived.account-groups ]]; then
+	cat "$SNAPDIR/derived.account-groups"
 	fatal "teardown left the private groups of accounts it deleted"
 fi
 
@@ -354,23 +418,24 @@ fi
 # learner made. Anything else is a leak, whoever's it is, and whichever step
 # (including the step-4 re-plant) made it. Accounts get no allowance at all,
 # since teardown deletes the ones the solution created too.
-unexpected_groups=$(only_in_second "$(printf '%s\n%s\n' "$groups_pre" "$learner_groups")" "$groups_final")
-if [[ -n $unexpected_groups ]]; then
-	printf '%s\n' "$unexpected_groups"
+cat "$(snap pre group)" "$SNAPDIR/derived.learner-groups" >"$SNAPDIR/derived.allowed-groups"
+only_in_second "$SNAPDIR/derived.allowed-groups" "$(snap final group)" >"$SNAPDIR/derived.unexpected-groups"
+if [[ -s $SNAPDIR/derived.unexpected-groups ]]; then
+	cat "$SNAPDIR/derived.unexpected-groups"
 	fatal "teardown left groups that were neither there before nor made by the learner"
 fi
-unexpected_users=$(only_in_second "$users_pre" "$(db_names passwd)")
-if [[ -n $unexpected_users ]]; then
-	printf '%s\n' "$unexpected_users"
+only_in_second "$(snap pre passwd)" "$(snap final passwd)" >"$SNAPDIR/derived.unexpected-users"
+if [[ -s $SNAPDIR/derived.unexpected-users ]]; then
+	cat "$SNAPDIR/derived.unexpected-users"
 	fatal "teardown left accounts that were not there before the lab"
 fi
 
 # Everything else the solution made is the learner's design. Report, never fail
 # and never delete: a harness that tidies up in order to pass hides the day
 # teardown stops removing something it does own.
-kept=$(in_both "$learner_groups" "$groups_final")
-if [[ -n $kept ]]; then
-	info "left behind by design (learner-created groups; teardown does not delete them): $(tr '\n' ' ' <<<"$kept")"
+in_both "$SNAPDIR/derived.learner-groups" "$(snap final group)" >"$SNAPDIR/derived.kept"
+if [[ -s $SNAPDIR/derived.kept ]]; then
+	info "left behind by design (learner-created groups; teardown does not delete them): $(tr '\n' ' ' <"$SNAPDIR/derived.kept")"
 fi
 
 # The same globs the banner printed, expanded inside the machine rather than
