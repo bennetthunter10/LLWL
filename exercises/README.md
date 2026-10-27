@@ -90,5 +90,8 @@ Copy the shape of `lab1`. Conventions:
   breaks it without any error to tell you why.
 - Labs are verified with `tools/vmtest.sh <lab>`, which runs the whole lifecycle in a disposable
   Ubuntu machine and asserts, in order: plant, then `check.sh` must fail; the reference solution
-  makes it pass; re-planting the solved lab breaks it again; `teardown.sh` leaves nothing behind;
-  and the learner's `sudo` still works. Run it before opening a PR.
+  makes it pass; re-planting the solved lab breaks it again; `teardown.sh` leaves behind nothing
+  the harness knows how to look for; and the learner's `sudo` still works. Run it before opening
+  a PR. The leftover check covers a fixed list of sources, which each run prints up front
+  together with what it cannot see — so if your lab creates a kind of state that list does not
+  cover, a `PASS` is not evidence your teardown is complete, and the list needs to grow.

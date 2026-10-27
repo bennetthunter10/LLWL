@@ -6,14 +6,21 @@
 #     tools/vmtest.sh lab2 --keep   # leave the synced repo in the machine to poke at
 #
 # This is the repo's test suite. A lab is "well-formed" when all of these
-# hold, which is exactly what this script asserts:
+# hold, which is what this script asserts:
 #
 #   1. setup.sh plants cleanly on a fresh machine
 #   2. check.sh FAILS afterwards -- a lab nobody can fail teaches nothing
 #   3. solutions/bennett.sh takes it to all-green in one run
 #   4. re-running setup.sh from the SOLVED state breaks it again
-#   5. teardown.sh leaves no users, groups, units or paths behind
+#   5. teardown.sh leaves behind nothing this script knows how to look for
 #   6. the learner's sudo still works afterwards
+#
+# Assertion 5 is narrower than it sounds, and the narrowness is the point. The
+# verdict is a set difference over a pair of name databases plus a sweep of a
+# fixed list of path globs -- which every run prints before it does anything. A
+# lab can leak anything not on that list and still be called well-formed. The
+# list grows as labs start using kinds of state it does not cover; until then,
+# the banner says out loud what a PASS is worth.
 #
 # Development happens on macOS, so none of this can run on the host.
 
@@ -46,6 +53,53 @@ VM_ROOT() { orb -m "$MACHINE" sudo -- "$@"; }
 fatal() { printf '\033[31mFAIL\033[0m  %s\n' "$1" >&2; exit 1; }
 info() { printf '\033[33mNOTE\033[0m  %s\n' "$1"; }
 step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
+
+# ---------------------------------------------------------------------------
+# What "leaves nothing behind" is actually measured over.
+#
+# The step-5 verdict is a set difference over a pair of name databases plus a
+# sweep of these globs, and nothing else. Keeping the globs in one array means
+# the banner below and the sweep that enforces them cannot drift apart: a path
+# shape absent from this array is invisible to this script, and a run says so
+# before it starts rather than after it has printed PASS.
+LEFTOVER_GLOBS=(
+	'/srv/llwl*'
+	'/etc/llwl*'
+	'/var/log/llwl*'
+	'/var/lib/llwl-*'
+	'/home/llwl*'
+	'/etc/systemd/system/llwl-*'
+	'/etc/sudoers.d/llwl-*'
+)
+
+# Hand-maintained, and meant to shrink. Each line is a kind of state a lab
+# could leak with nothing here to notice. Delete a line only in the commit that
+# adds the source covering it. Writing these down fixes nothing -- it is what
+# stops the PASS at the end meaning more than it has earned, and it is the
+# to-do list for making it mean more.
+UNMEASURED=(
+	'systemd enablement symlinks (.../multi-user.target.wants/llwl-*): the unit glob above does not reach them'
+	'unit state: a lab-planted unit left running, failed or masked'
+	'group membership granted to accounts that already existed'
+	'what a sudoers drop-in grants: only the presence of /etc/sudoers.d/llwl-* is seen, never its contents'
+	'setuid and setgid bits, anywhere'
+	'ACLs, on any path'
+	'Docker containers, images, networks and volumes'
+	'NFS exports, and anything mounted'
+)
+
+step "what this run measures"
+# "group" and "passwd" are two literals here, not a list the code below reads:
+# db_names is still called with a literal argument at each snapshot. Making
+# this the single source of truth is the next harness change; until then these
+# two names are kept in step with those calls by hand.
+echo "  name databases, compared before and after:  group  passwd"
+echo "  accounts whose name begins with llwl"
+echo "  paths that must not exist once teardown has run:"
+printf '      %s\n' "${LEFTOVER_GLOBS[@]}"
+echo
+echo "  NOT measured -- a lab can leak any of this and still be called well-formed:"
+printf '      %s\n' "${UNMEASURED[@]}"
 
 # Create the machine on first use. A real VM is required (not a container)
 # because the labs need systemd as PID 1.
@@ -208,11 +262,12 @@ if [[ -n $kept ]]; then
 	info "left behind by design (learner-created groups; teardown does not delete them): $(tr '\n' ' ' <<<"$kept")"
 fi
 
+# The same globs the banner printed, expanded inside the machine rather than
+# out here: ${LEFTOVER_GLOBS[*]} joins them into the command string, and the
+# machine's own shell is what matches them against its own filesystem.
 leftovers=$(VM bash -c "
 	getent passwd | grep -E '^llwl' || true
-	ls -d /srv/llwl* /etc/llwl* /var/log/llwl* /var/lib/llwl-* /home/llwl* 2>/dev/null || true
-	ls /etc/systemd/system/llwl-* 2>/dev/null || true
-	ls /etc/sudoers.d/llwl-* 2>/dev/null || true
+	ls -d ${LEFTOVER_GLOBS[*]} 2>/dev/null || true
 ")
 if [[ -n ${leftovers//[[:space:]]/} ]]; then
 	printf '%s\n' "$leftovers"
@@ -223,4 +278,4 @@ step "6. the learner's sudo still works"
 VM sudo -n true || fatal "sudo is broken on the test machine after this lab ran"
 
 [[ $KEEP == --keep ]] || VM rm -rf /tmp/llwl
-printf '\n\033[32mPASS\033[0m  %s is well-formed\n' "$LAB"
+printf '\n\033[32mPASS\033[0m  %s is well-formed, as measured by the sources listed at the top of this run\n' "$LAB"

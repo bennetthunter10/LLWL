@@ -11,8 +11,15 @@ verified inside a disposable Ubuntu machine rather than on your laptop.
     tools/vmtest.sh lab2 --keep     # ... and leave the synced repo in the machine to poke at
 
 A lab is well-formed when it plants cleanly, fails its own checker afterwards, goes green under
-`solutions/bennett.sh`, breaks again when re-planted from the solved state, and tears down without
-a trace. Run it before opening a PR that adds or changes a lab.
+`solutions/bennett.sh`, breaks again when re-planted from the solved state, and tears down
+leaving behind nothing the harness knows how to look for. Run it before opening a PR that adds
+or changes a lab.
+
+That last clause is deliberately weaker than "without a trace". The leftover verdict is computed
+over a fixed list of sources — two name databases and a handful of path globs — and every run
+prints that list, along with the kinds of state it cannot see, before it starts. Read the banner
+before trusting a `PASS`: a lab that leaks something off the list still passes. Adding a source is
+how the list shrinks, and no source is trusted until it has been watched failing.
 
 The machine is created on demand and named `llwl-test`. Delete it with `orb delete llwl-test`.
 
