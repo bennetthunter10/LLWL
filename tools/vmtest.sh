@@ -290,12 +290,6 @@ SOURCES=(
 	'sudoersd|fail|sha256sum /etc/sudoers.d/* 2>/dev/null | cut -c1-12,66- | sed "s|/etc/sudoers.d/||" | sort -k2'
 	'setuid|fail|find / -xdev -perm /6000 -type f -printf "%M %p\n" 2>/dev/null | sort'
 	'member|bespoke|getent group | cut --delimiter=: --fields=1,4'
-	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
-	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
-	# the middle of the unit name. The cut runs before the grep so the match
-	# sees only the name and active-state columns: a unit whose description
-	# merely mentions llwl is not reported, and the state column is a fixed
-	# vocabulary that cannot contain it.
 	# Host-global: OrbStack machines share one kernel, so loop devices (like
 	# device-mapper mappings and LVM metadata) belong to the whole Mac, not to
 	# this machine, and survive "orb delete". This source therefore measures
@@ -311,6 +305,12 @@ SOURCES=(
 	# so a machine without lvm2 (labs 1 and 2) prints nothing and succeeds.
 	# Note mode until a lab installs lvm2 and a sabotage can be watched failing.
 	'lvm|note|{ vgs --noheadings --options vg_name 2>/dev/null; lvs --noheadings --options vg_name,lv_name 2>/dev/null; } | sed "s/^ *//" | tr -s " " | sort'
+	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
+	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
+	# the middle of the unit name. The cut runs before the grep so the match
+	# sees only the name and active-state columns: a unit whose description
+	# merely mentions llwl is not reported, and the state column is a fixed
+	# vocabulary that cannot contain it.
 	'unit|fail|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | tr -s " " | cut -d" " -f1,3 | grep "llwl"; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
 )
 
@@ -527,8 +527,11 @@ removed=$(VM_ROOT bash -c '
 	# volume group haunts every later run on every machine. Everything here
 	# is allow-listed: one volume group name and the backing files this
 	# harness knows it creates (lab 3 and the loop sabotage), never a glob,
-	# never losetup -D, never a group it did not name. Skipped entirely where
-	# there is no LVM tooling, which is labs 1 and 2.
+	# never losetup -D, never a group it did not name.
+	# The volume group is only reaped where there is LVM tooling. The loop
+	# reap is not gated on it: losetup ships in util-linux, and step 0 is the
+	# backstop for a stranded loop device on exactly the machines (labs 1 and
+	# 2) that have no lvm2.
 	if command -v vgs >/dev/null 2>&1; then
 		vg=llwlvg
 		if vgs --noheadings "$vg" >/dev/null 2>&1; then
@@ -541,15 +544,15 @@ removed=$(VM_ROOT bash -c '
 				if pvremove --yes "$pv" >/dev/null 2>&1; then echo "removed physical volume $pv"; else echo "COULD NOT REMOVE physical volume $pv"; fi
 			done
 		fi
-		for img in /var/lib/llwl-storage.img /var/lib/selftest-loop.img; do
-			for dev in $(losetup --noheadings --output NAME --associated "$img" 2>/dev/null || true); do
-				if losetup --detach "$dev" >/dev/null 2>&1; then echo "detached loop device $dev ($img)"; else echo "COULD NOT DETACH loop device $dev ($img)"; fi
-			done
-			if [[ -e $img ]]; then
-				if rm --force "$img"; then echo "removed $img"; else echo "COULD NOT REMOVE $img"; fi
-			fi
-		done
 	fi
+	for img in /var/lib/llwl-storage.img /var/lib/selftest-loop.img; do
+		for dev in $(losetup --noheadings --output NAME --associated "$img" 2>/dev/null || true); do
+			if losetup --detach "$dev" >/dev/null 2>&1; then echo "detached loop device $dev ($img)"; else echo "COULD NOT DETACH loop device $dev ($img)"; fi
+		done
+		if [[ -e $img ]]; then
+			if rm --force "$img"; then echo "removed $img"; else echo "COULD NOT REMOVE $img"; fi
+		fi
+	done
 ')
 if [[ -n $removed ]]; then
 	printf '%s\n' "$removed" | sed 's/^/  /'
