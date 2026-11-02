@@ -155,13 +155,22 @@ fi
 #    ownership lesson real: a fresh filesystem is root's, not theirs.
 # ---------------------------------------------------------------------------
 
-getent passwd "$COLLECT_USER" >/dev/null || useradd \
-	--system \
-	--no-create-home \
-	--home-dir /nonexistent \
-	--shell /usr/sbin/nologin \
-	--comment "LLWL lab 3 collector service account" \
-	"$COLLECT_USER"
+# The account is recorded in the manifest, and so deleted by teardown, only if
+# this lab made it. A re-plant finds it already there because the FIRST plant
+# made it, so the previous manifest's claim is carried forward; an account that
+# was somebody else's before the lab ever ran is used but never claimed.
+OWNS_USER=no
+claimed user "$COLLECT_USER" && OWNS_USER=yes
+if ! getent passwd "$COLLECT_USER" >/dev/null; then
+	useradd \
+		--system \
+		--no-create-home \
+		--home-dir /nonexistent \
+		--shell /usr/sbin/nologin \
+		--comment "LLWL lab 3 collector service account" \
+		"$COLLECT_USER"
+	OWNS_USER=yes
+fi
 
 # ---------------------------------------------------------------------------
 # 3. The tree. alpha and beta are plain directories on the root filesystem, and
@@ -180,6 +189,7 @@ chmod 0755 "$LAB_ROOT"
 seed() {
 	local dir=$1 name=$2
 	is_mountpoint "$dir" && return 0
+	rm -f "$dir/seed.txt"
 	cat >"$dir/seed.txt" <<SEED
 This file lives on the ROOT filesystem, in the directory $dir.
 If you can read it, nothing is mounted on $dir yet.
@@ -198,6 +208,13 @@ seed "$BETA" beta
 #    run them, in the lab root where a learner doing `ls` in tier 1 will find
 #    them.
 # ---------------------------------------------------------------------------
+
+# Every file written below is removed first. A learner may have replaced one
+# with a symlink -- `systemctl mask` does exactly that to a unit, pointing it at
+# /dev/null -- and writing or chmod-ing through a link would reach whatever it
+# points at. The names are this lab's, so removing a link at one is correct,
+# and the fresh file is a regular one.
+rm -f "$COLLECT_SCRIPT" "$CLEANUP_SCRIPT" "$COLLECT_UNIT" "$CLEANUP_UNIT"
 
 cat >"$COLLECT_SCRIPT" <<'COLLECTOR'
 #!/usr/bin/env bash
@@ -284,6 +301,9 @@ chmod 0644 "$COLLECT_UNIT" "$CLEANUP_UNIT"
 #    by asking the system (section 0's test), not by reading a note.
 # ---------------------------------------------------------------------------
 
+user_line=""
+[[ $OWNS_USER == yes ]] && user_line="user $COLLECT_USER"
+rm -f "$MANIFEST"
 cat >"$MANIFEST" <<MANIFESTEOF
 # LLWL lab 3 manifest -- every object this lab owns, in creation order.
 # teardown.sh removes these in reverse. Kinds: path, unit, user.
@@ -293,7 +313,7 @@ path $COLLECT_UNIT
 path $CLEANUP_UNIT
 unit $COLLECT_SVC.service
 unit $CLEANUP_SVC.service
-user $COLLECT_USER
+$user_line
 MANIFESTEOF
 chmod 0644 "$MANIFEST"
 
@@ -309,12 +329,22 @@ systemctl daemon-reload
 # ---------------------------------------------------------------------------
 
 if [[ $REPLANT == yes ]] && is_mountpoint "$ALPHA"; then
+	# Clear systemd's start-rate limit first: back-to-back re-plants are legal.
+	systemctl reset-failed "$COLLECT_SVC.service" 2>/dev/null || true
 	systemctl restart "$COLLECT_SVC.service" || warn "the collector would not start; tier 4 will fail until it does"
 	if systemctl is-active --quiet "$COLLECT_SVC.service"; then
-		# The unit has started once the process is forked; the log has
-		# something in it a moment later, and the cleanup job should find that.
+		# The unit has started once the process is forked; it holds the log
+		# open a moment later. Cleanup has to run after that, or it deletes a
+		# log nobody is writing and the defect is not armed. Held open means
+		# a descriptor of the collector's own points at the log, and the log
+		# is not empty, so the cleanup has something to report.
+		collector_pid=$(systemctl show --property=MainPID --value "$COLLECT_SVC.service")
 		for _ in {1..50}; do
-			[[ -s $ALPHA/collector.log ]] && break
+			if [[ -s $ALPHA/collector.log ]] && [[ $collector_pid -gt 0 ]]; then
+				for fd in /proc/"$collector_pid"/fd/*; do
+					[[ $(readlink -- "$fd" 2>/dev/null) == "$ALPHA/collector.log" ]] && break 2
+				done
+			fi
 			sleep 0.1
 		done
 	fi
