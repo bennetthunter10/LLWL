@@ -450,6 +450,55 @@ else
 fi
 ! grep --quiet 'COULD NOT' <<<"$removed" || fatal "could not clear the machine; fix it by hand and re-run"
 
+# ---------------------------------------------------------------------------
+# 0.5. Provisioning.
+#
+# A lab may need packages the stock image lacks. It declares them, one apt
+# package per line, in exercises/<lab>/requires.txt; blank lines and # comments
+# are ignored and there is no other syntax. No file means no packages.
+#
+# Declarative rather than a provision.sh the harness would run as root, and
+# that is a security decision rather than a style one. A free-form root script
+# executing before the baseline snapshot is the single place in this harness
+# where a lab could widen privilege with nothing watching -- it would launder
+# exactly what step 7 exists to catch. A list of package names cannot.
+#
+# Names are validated before they reach apt, and passed as separate arguments
+# rather than interpolated into a command line, so a line in this file is a
+# package name or it is an error -- never a command.
+#
+# This runs BEFORE the pre snapshot on purpose. Packages create users, groups
+# and files of their own -- nfs-kernel-server brings a statd account with it --
+# and those belong to the machine's baseline. Installed afterwards they would
+# show up as something the lab leaked.
+REQUIRES=$REPO/exercises/$LAB/requires.txt
+if [[ -f $REQUIRES ]]; then
+	step "0.5. install what $LAB requires"
+	packages=()
+	while read -r pkg _; do
+		[[ -n $pkg && $pkg != '#'* ]] || continue
+		[[ $pkg =~ ^[a-z0-9][a-z0-9+.-]*$ ]] ||
+			fatal "requires.txt: refusing '$pkg' -- a package name is lower-case letters, digits, plus, dot and dash"
+		packages+=("$pkg")
+	done <"$REQUIRES"
+
+	missing=()
+	for pkg in ${packages[@]+"${packages[@]}"}; do
+		if VM dpkg -s "$pkg" >/dev/null 2>&1; then
+			echo "  $pkg already installed"
+		else
+			missing+=("$pkg")
+		fi
+	done
+
+	if ((${#missing[@]})); then
+		echo "  installing: ${missing[*]}"
+		VM_ROOT apt-get update --quiet=2 || fatal "apt-get update failed in $MACHINE"
+		VM_ROOT env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends "${missing[@]}" ||
+			fatal "could not install what $LAB requires: ${missing[*]}"
+	fi
+fi
+
 snapshot pre
 
 step "1. plant"

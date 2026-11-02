@@ -88,6 +88,12 @@ Copy the shape of `lab1`. Conventions:
   harness below matches that literal string, and `fail()` in `common.sh` is what prints it — so a
   lab that uses the output helpers gets this for free, and one that hand-rolls its own output
   breaks it without any error to tell you why.
+- A lab that needs packages beyond the stock Ubuntu image lists them in `requires.txt` next to
+  its scripts, one apt package per line, `#` comments allowed. The harness installs them before
+  taking its baseline, so a package's own users and files are never mistaken for the lab's. Put
+  the same list in the lab README as something the learner installs by hand — `setup.sh` must not
+  install packages itself, because the learner's machine is not disposable and a lab does not get
+  to change what is on it.
 - Labs are verified with `tools/vmtest.sh <lab>`, which runs the whole lifecycle in a disposable
   Ubuntu machine and asserts, in order: plant, then `check.sh` must fail; the reference solution
   makes it pass; re-planting the solved lab breaks it again; `teardown.sh` leaves behind nothing
