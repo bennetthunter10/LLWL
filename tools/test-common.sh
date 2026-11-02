@@ -422,6 +422,24 @@ else
 	skip "no lvm2 here -- the real-volume-group probe tests are skipped"
 fi
 
+# exits_1 CMD... -- the answer must be exactly 1, not just "not 0". `no` accepts
+# any non-zero status, and 2 ("could not look") is a different answer.
+exits_1() {
+	local rc=0
+	"$@" >/dev/null 2>&1 || rc=$?
+	if ((rc == 1)); then pass "exit 1: $*"; else fail "$* exited $rc, want 1"; fi
+}
+
+# one_partition FILE -- write an MBR with a single 32 MB partition at sector
+# 2048 by hand. The machine has no fdisk, sfdisk or parted (the lab has the
+# learner install those), and writing the 16-byte entry and the 55 AA signature
+# directly needs nothing but dd.
+one_partition() {
+	printf '\x00\x00\x02\x00\x8e\xfe\xff\xff\x00\x08\x00\x00\x00\x00\x01\x00' |
+		dd of="$1" bs=1 seek=446 conv=notrunc status=none
+	printf '\x55\xaa' | dd of="$1" bs=1 seek=510 conv=notrunc status=none
+}
+
 # vg_is_ours is the gate that decides whether teardown may vgremove, so each
 # way a group can fail to be ours is pinned, and so is the partial case, where
 # a group is half on the lab's image and half somewhere else.
@@ -431,27 +449,49 @@ if command -v vgs >/dev/null 2>&1 && command -v lvs >/dev/null 2>&1; then
 	LOOP2=$(losetup --find --show "$IMG2")
 	wipefs -a -q "$LOOP" "$LOOP2"
 	pvcreate -q "$LOOP" "$LOOP2" >/dev/null
-	no vg_is_ours "$TVG" "$IMG"
+	exits_1 vg_is_ours "$TVG" "$IMG"
 	silent vg_is_ours "$TVG" "$IMG"
-	no shadowed vg_is_ours "$TVG" "$IMG"
+	exits_1 shadowed vg_is_ours "$TVG" "$IMG"
 	vgcreate -q "$TVG" "$LOOP" >/dev/null
 	ok vg_is_ours "$TVG" "$IMG"
 	silent vg_is_ours "$TVG" "$IMG"
-	no vg_is_ours "$TVG" "$IMG2"
-	no vg_is_ours "$TVG" /nonexistent/llwl.img
-	no vg_is_ours nosuchvg "$IMG"
+	exits_1 vg_is_ours "$TVG" "$IMG2"
+	exits_1 vg_is_ours "$TVG" /nonexistent/llwl.img
+	exits_1 vg_is_ours nosuchvg "$IMG"
 	as_u_probe vg_is_ours "$TVG" "$IMG"
 	cannot_look "vg_is_ours as an unprivileged user with no sudo ticket"
 	vgremove -qf "$TVG" >/dev/null
 	vgcreate -q "$TVG" "$LOOP2" >/dev/null
-	no vg_is_ours "$TVG" "$IMG"
+	exits_1 vg_is_ours "$TVG" "$IMG"
 	ok vg_is_ours "$TVG" "$IMG2"
 	vgextend -q "$TVG" "$LOOP" >/dev/null
-	no vg_is_ours "$TVG" "$IMG"
-	no vg_is_ours "$TVG" "$IMG2"
+	exits_1 vg_is_ours "$TVG" "$IMG"
+	exits_1 vg_is_ours "$TVG" "$IMG2"
 	vgremove -qf "$TVG" >/dev/null
 	pvremove -qf "$LOOP" "$LOOP2" >/dev/null
+	# The partition form: a PV on loopNpM of our image is ours; one on a
+	# partition of another image is not. Needs the device re-attached with
+	# --partscan so the partition nodes exist.
+	losetup -d "$LOOP" "$LOOP2"
+	wipefs -a -q "$IMG" "$IMG2"
+	one_partition "$IMG"
+	one_partition "$IMG2"
+	LOOP=$(losetup --find --show --partscan "$IMG")
+	LOOP2=$(losetup --find --show --partscan "$IMG2")
+	udevadm settle
+	for _ in {1..50}; do [[ -b ${LOOP}p1 && -b ${LOOP2}p1 ]] && break; sleep 0.1; done
+	pvcreate -q "${LOOP}p1" "${LOOP2}p1" >/dev/null
+	vgcreate -q "$TVG" "${LOOP}p1" >/dev/null
+	ok vg_is_ours "$TVG" "$IMG"
+	exits_1 vg_is_ours "$TVG" "$IMG2"
+	vgremove -qf "$TVG" >/dev/null
+	vgcreate -q "$TVG" "${LOOP2}p1" >/dev/null
+	exits_1 vg_is_ours "$TVG" "$IMG"
+	ok vg_is_ours "$TVG" "$IMG2"
+	vgremove -qf "$TVG" >/dev/null
+	pvremove -qf "${LOOP}p1" "${LOOP2}p1" >/dev/null
 	losetup -d "$LOOP2"
+	wipefs -a -q "$LOOP" 2>/dev/null
 	rm -f "$IMG2"
 else
 	skip "no lvm2 here -- the vg_is_ours tests are skipped"
@@ -460,11 +500,6 @@ fi
 # `no` accepts any non-zero status, but callers (and `set -e` scripts that
 # test `$?`) were promised 1 -- vgs says 5, mountpoint says 32.
 section "an absent subject answers exactly 1"
-exits_1() {
-	local rc=0
-	"$@" >/dev/null 2>&1 || rc=$?
-	if ((rc == 1)); then pass "exit 1: $*"; else fail "$* exited $rc, want 1"; fi
-}
 exits_1 vg_exists nosuchvg
 exits_1 lv_exists nosuchvg nosuchlv
 exits_1 shadowed vg_exists nosuchvg

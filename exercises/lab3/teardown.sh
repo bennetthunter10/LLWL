@@ -66,22 +66,6 @@ need_linux
 need_root
 need_cmd systemctl
 
-is_allowed() {
-	local p=$1 a parent
-	[[ $p == /* && $p != *..* ]] || return 1
-	for a in "${ALLOWED[@]}"; do
-		if [[ $p == "$a" || $p == "$a"/* ]]; then
-			# No symlink in the directories above it: a link inside the lab
-			# root must not carry a delete out of it. The last component may
-			# itself be a link (a masked unit); removing it removes the link.
-			parent=$(dirname -- "$p")
-			[[ $(readlink -f -- "$parent") == "$parent" ]] || return 1
-			return 0
-		fi
-	done
-	return 1
-}
-
 # Exact-match membership: in_list VALUE ITEM...
 in_list() {
 	local needle=$1 item
@@ -90,6 +74,21 @@ in_list() {
 		[[ $item == "$needle" ]] && return 0
 	done
 	return 1
+}
+
+# A path is deletable only if it is EXACTLY one of ALLOWED. Not a prefix match:
+# a path below the lab root can lie on a filesystem the learner mounted on alpha
+# or beta, and --one-file-system does not protect a path that is named
+# explicitly. The lab root is removed as a whole, once, and has_mount_at_or_below
+# refuses that if anything is mounted in it. The parent directory must not be a
+# symlink; the last component may be one (a masked unit), and removing it
+# removes the link.
+is_allowed() {
+	local p=$1 parent
+	[[ $p == /* && $p != *..* ]] || return 1
+	in_list "$p" "${ALLOWED[@]}" || return 1
+	parent=$(dirname -- "$p")
+	[[ $(readlink -f -- "$parent") == "$parent" ]]
 }
 
 # Is anything mounted at P or below it?
@@ -192,6 +191,37 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 0. /etc/fstab. Teardown removes the logical volumes and the loop device. A
+#    line there that names them (the group, the lab's mountpoints or its image)
+#    would then point at a device that is gone, and without `nofail` that
+#    stops the machine booting -- the one failure this lab is written to
+#    prevent. /etc/fstab is a shared system file this lab did not create, so
+#    it is never edited here: such a line is a refusal, raised BEFORE anything
+#    is changed, and the operator fixes it and runs this again. Any matching
+#    line refuses, nofail or not. (A line naming the volumes by UUID has the
+#    lab's mountpoint in it too.)
+# ---------------------------------------------------------------------------
+
+fstab_pattern='llwlvg|/srv/llwl-storage|/var/lib/llwl-storage\.img'
+stranding=()
+if [[ -r /etc/fstab ]]; then
+	while IFS= read -r line || [[ -n $line ]]; do
+		[[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+		[[ $line =~ $fstab_pattern ]] && stranding+=("$line")
+	done </etc/fstab
+fi
+if ((${#stranding[@]} > 0)); then
+	for line in "${stranding[@]}"; do
+		refuse "refusing to remove the lab's volumes while /etc/fstab still has this line: $line"
+	done
+	warn ""
+	warn "Nothing was removed. Taking the volumes away while those lines stand can stop the machine booting: a missing device drops it into emergency mode. This script does not edit /etc/fstab. Remove the line(s), then run teardown.sh again."
+	warn "Declined:"
+	for r in "${refused[@]}"; do warn "  - $r"; done
+	exit 1
+fi
+
+# ---------------------------------------------------------------------------
 # 1. Units first: a running collector holds the log open on alpha, and a busy
 #    filesystem cannot be unmounted.
 # ---------------------------------------------------------------------------
@@ -219,7 +249,11 @@ mount_units_safe=yes
 for m in "${MOUNTPOINTS[@]}"; do
 	is_mountpoint "$m" || continue
 	src=$(fs_of "$m" || true)
-	if [[ $src != /dev/mapper/$VG-* ]]; then
+	# Device-mapper doubles every hyphen in a name, so a group called llwlvg-x
+	# shows up as /dev/mapper/llwlvg--x-<lv>, which the first glob alone would
+	# take for one of ours. An LV name cannot begin with a hyphen, so the
+	# doubled form is never one of this group's volumes.
+	if [[ $src != /dev/mapper/$VG-* || $src == /dev/mapper/$VG--* ]]; then
 		refuse "refusing to unmount $m -- what is mounted there (${src:-unknown}) is not a volume of $VG"
 		mount_units_safe=no
 		continue
@@ -264,8 +298,15 @@ for u in "${ALLOWED_UNITS[@]}" "${ALLOWED_MOUNT_UNITS[@]}"; do systemctl reset-f
 #    is no group to ask, and each PV was already proved to sit on our image.
 # ---------------------------------------------------------------------------
 
+# Set only when the group is gone. Detaching a loop device that device-mapper
+# still holds does not fail -- losetup sets autoclear and returns 0 -- so the
+# PV would vanish from under a live group, vg_is_ours could then never find it
+# on our image again, and a re-run would refuse its own group for good. Step 5
+# therefore needs this, not merely the absence of an error.
+vg_gone=no
 vg_state=0
 vg_exists "$VG" || vg_state=$?
+[[ $vg_state == 1 ]] && vg_gone=yes
 case $vg_state in
 0)
 	# vg_is_ours is three-valued too: 1 is "not ours", 2 is "could not look".
@@ -286,6 +327,7 @@ case $vg_state in
 		# somewhere else is reported by lvremove failing, not forced.
 		if lvremove --yes -- "$VG" && vgremove --yes -- "$VG"; then
 			info "removed volume group $VG"
+			vg_gone=yes
 			for pv in "${pvs_to_remove[@]}"; do
 				pvremove --yes -- "$pv" >/dev/null 2>&1 || warn "could not wipe the LVM label on $pv"
 			done
@@ -303,6 +345,10 @@ esac
 
 for img in "${ALLOWED_LOOP_BACKING[@]}"; do
 	devs=$(loop_device_for "$img" 2>/dev/null || true)
+	if [[ $vg_gone != yes && -n $devs ]]; then
+		fail_step "not detaching the loop device(s) for $img ($(tr '\n' ' ' <<<"$devs")) -- volume group $VG is still there and may have physical volumes on them"
+		continue
+	fi
 	for dev in $devs; do
 		# Defence against the lookup itself being wrong: ask the device.
 		back=$(backing_of "$dev")
