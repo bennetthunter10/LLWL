@@ -6,3 +6,6 @@
 
 # Scratch space for subagent-driven execution (ledger, briefs, review packages)
 .superpowers/
+
+# Harness-created worktrees (EnterWorktree)
+.claude/
