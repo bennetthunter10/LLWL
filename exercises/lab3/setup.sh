@@ -72,27 +72,49 @@ claimed() {
 	[[ -f $MANIFEST ]] && grep --quiet --line-regexp --fixed-strings -- "$1 $2" "$MANIFEST"
 }
 
-# A volume group called llwlvg that this lab never claimed is not ours to build
-# on, and teardown must never be pointed at it. vg_exists is three-valued:
-# 2 means "could not look", which is not the same as "not there".
+# Is a volume group called llwlvg this lab's? The manifest cannot say: the lab
+# never creates the group, the learner does. What can say is the world itself.
+# A group is this lab's if every one of its physical volumes sits on a loop
+# device backed by the lab's own image. Absent: first plant. On our image: the
+# learner's stack from an earlier plant, to be left alone. Anywhere else:
+# somebody else's, and nothing here may build on it or let teardown near it.
+#
+# vg_exists is three-valued: 2 means "could not look", which is not the same as
+# "not there".
+vg_is_ours() {
+	local pv dev ours found=no devs
+	devs=$(loop_device_for "$IMAGE" 2>/dev/null || true)
+	while read -r pv; do
+		[[ -n $pv ]] || continue
+		found=yes
+		ours=no
+		for dev in $devs; do
+			[[ $pv == "$dev" || $pv =~ ^"$dev"p[0-9]+$ ]] && ours=yes
+		done
+		[[ $ours == yes ]] || return 1
+	done < <(pvs --noheadings -o pv_name --select "vg_name=$VG" 2>/dev/null | tr -d ' ')
+	[[ $found == yes ]]
+}
+
 vg_state=0
 vg_exists "$VG" || vg_state=$?
 case $vg_state in
 0)
-	claimed vg "$VG" || die "a volume group named $VG already exists and this lab did not plant a claim on it. It will not build over a volume group it does not own. Rename it (sudo vgrename $VG somethingelse) and run setup.sh again."
+	vg_is_ours || die "a volume group named $VG already exists and its physical volumes are not on $IMAGE, so it is not this lab's. It will not build over a volume group it does not own. Rename it (sudo vgrename $VG somethingelse) and run setup.sh again."
 	;;
 2) die "cannot ask LVM whether $VG exists; run setup.sh as root" ;;
 esac
 
 # The lab root itself is never a filesystem of this lab's: the learner mounts on
-# alpha and beta, below it. Anything mounted on it belongs to somebody else, and
-# so does anything mounted on alpha or beta that this lab did not claim.
+# alpha and beta, below it. Anything mounted on it belongs to somebody else. So
+# does anything mounted on alpha or beta that is not one of llwlvg's volumes,
+# which are what the learner mounts there (mapper form: see fs_of).
 if is_mountpoint "$LAB_ROOT"; then
 	die "$LAB_ROOT is a mountpoint and this lab did not mount it. Unmount it and run setup.sh again."
 fi
 for m in "$ALPHA" "$BETA"; do
-	if is_mountpoint "$m" && ! claimed mount "$m"; then
-		die "$m is a mountpoint and this lab did not mount it. Unmount it and run setup.sh again."
+	if is_mountpoint "$m" && [[ $(fs_of "$m" || true) != /dev/mapper/$VG-* ]]; then
+		die "$m is a mountpoint and its filesystem is not a volume of $VG. Unmount it and run setup.sh again."
 	fi
 done
 
@@ -216,12 +238,14 @@ COLLECTOR
 cat >"$CLEANUP_SCRIPT" <<'CLEANUP'
 #!/usr/bin/env bash
 # nightly-cleanup.sh -- alpha keeps filling up, and collector.log is the only
-# big thing on it. Clear it out so the space comes back, and print df so the
-# journal shows it worked.
+# big thing on it. Clear it out so the space comes back, and note in the journal
+# how much that was.
 set -eu
 
-rm -f /srv/llwl-storage/alpha/collector.log
-df -h /srv/llwl-storage/alpha
+LOG=/srv/llwl-storage/alpha/collector.log
+size=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+rm -f "$LOG"
+echo "reclaimed $size bytes from collector.log"
 CLEANUP
 
 cat >"$COLLECT_UNIT" <<UNITFILE
@@ -254,23 +278,15 @@ chmod 0755 "$COLLECT_SCRIPT" "$CLEANUP_SCRIPT"
 chmod 0644 "$COLLECT_UNIT" "$CLEANUP_UNIT"
 
 # ---------------------------------------------------------------------------
-# 5. Manifest. Everything this lab OWNS, whether setup.sh created it or the
-#    learner is expected to. Three kinds are new in this lab:
-#
-#      loop   a backing file: teardown detaches the loop device(s) attached to
-#             THIS FILE, found by asking losetup, never by device name
-#      mount  a directory setup.sh created: whatever is mounted there is
-#             unmounted before the directory is touched
-#      vg     a volume group name the learner will create. setup.sh did not make
-#             it and cannot; it is claimed up front the way lab 2 claims
-#             llwlnadia, and section 0 has just established that nothing else
-#             holds the name. teardown.sh must still check that the group's
-#             physical volumes sit on this lab's loop device before removing it.
+# 5. Manifest. Only what setup.sh itself created. The loop device, partitions,
+#    volume group, logical volumes and mounts are the learner's, and are not
+#    recorded: the lab owns the image, and teardown.sh decides what sits on it
+#    by asking the system (section 0's test), not by reading a note.
 # ---------------------------------------------------------------------------
 
 cat >"$MANIFEST" <<MANIFESTEOF
 # LLWL lab 3 manifest -- every object this lab owns, in creation order.
-# teardown.sh removes these in reverse. Kinds: path, unit, user, note, loop, mount, vg.
+# teardown.sh removes these in reverse. Kinds: path, unit, user.
 path $IMAGE
 path $LAB_ROOT
 path $COLLECT_UNIT
@@ -278,10 +294,6 @@ path $CLEANUP_UNIT
 unit $COLLECT_SVC.service
 unit $CLEANUP_SVC.service
 user $COLLECT_USER
-loop $IMAGE
-mount $ALPHA
-mount $BETA
-vg $VG
 MANIFESTEOF
 chmod 0644 "$MANIFEST"
 
@@ -299,9 +311,10 @@ systemctl daemon-reload
 if [[ $REPLANT == yes ]] && is_mountpoint "$ALPHA"; then
 	systemctl restart "$COLLECT_SVC.service" || warn "the collector would not start; tier 4 will fail until it does"
 	if systemctl is-active --quiet "$COLLECT_SVC.service"; then
-		# The unit has started once the process is forked; the log exists a moment later.
+		# The unit has started once the process is forked; the log has
+		# something in it a moment later, and the cleanup job should find that.
 		for _ in {1..50}; do
-			[[ -e $ALPHA/collector.log ]] && break
+			[[ -s $ALPHA/collector.log ]] && break
 			sleep 0.1
 		done
 	fi
