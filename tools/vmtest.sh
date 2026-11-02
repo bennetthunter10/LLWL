@@ -101,6 +101,7 @@ SELFTEST_CATALOGUE=(
 	'leak-sudoers|after-teardown|drop a file into /etc/sudoers.d whose name does not begin with llwl-, invisible to the sudoers glob. It holds a comment and grants nothing: detection is by name and hash, so a harmless file proves the same thing as a dangerous one'
 	'leak-setuid|after-teardown|leave a setuid binary in /usr/local/bin, a directory no path glob covers'
 	'leak-mountunit|after-teardown|leave an inert file named srv-llwl\x2dstorage-alpha.mount in /etc/systemd/system, the canonical name of a mount unit for /srv/llwl-storage/alpha. It does not begin with llwl, so it is invisible to a glob or unit filter anchored at the start of the name'
+	'leak-runtime-unit|after-teardown|leave an ACTIVE tmpfs mount unit, mnt-llwlselftest.mount, defined in /run/systemd/system and mounted at /mnt/llwlselftest. Neither directory is under any LEFTOVER_GLOBS entry, so the path sweep cannot see it and only the unit source can'
 	'widen-group|after-teardown|add an existing account to an existing group, which creates no file anywhere and shows up only as a changed member roster'
 )
 
@@ -140,6 +141,13 @@ selftest_cleanup() {
 	# Single quotes keep the backslash literal; the machine's bash receives
 	# the path whole and rm -f is already idempotent.
 	VM_ROOT bash -c 'rm -f "/etc/systemd/system/srv-llwl\x2dstorage-alpha.mount"' >/dev/null 2>&1 || true
+	# Stop before removing the file: the mount must be unmounted while systemd
+	# still knows the unit. Each step is independent so a half-applied
+	# sabotage still gets as clean as it can.
+	VM_ROOT systemctl stop mnt-llwlselftest.mount >/dev/null 2>&1 || true
+	VM_ROOT rm -f /run/systemd/system/mnt-llwlselftest.mount >/dev/null 2>&1 || true
+	VM_ROOT systemctl daemon-reload >/dev/null 2>&1 || true
+	VM_ROOT rmdir /mnt/llwlselftest >/dev/null 2>&1 || true
 }
 
 fire_sabotage() {
@@ -181,6 +189,17 @@ fire_sabotage() {
 		# started, so systemd has nothing to load or run. Only the file's
 		# name matters. The backslash is literal, as in a real escaped unit.
 		VM_ROOT bash -c 'printf "# llwl selftest marker, not a valid unit\n" >"/etc/systemd/system/srv-llwl\x2dstorage-alpha.mount"'
+		;;
+	leak-runtime-unit)
+		# Neither /run nor /mnt is under any LEFTOVER_GLOBS entry, so the path
+		# sweep cannot catch this and only the unit source can. It has to be
+		# started: systemd only keeps a unit loaded while something holds it,
+		# and an inactive unit nothing references is dropped from list-units
+		# at once (measured: a file plus daemon-reload is not enough).
+		VM_ROOT mkdir -p /run/systemd/system /mnt/llwlselftest
+		VM_ROOT bash -c 'printf "[Unit]\nDescription=selftest marker\n\n[Mount]\nWhat=tmpfs\nWhere=/mnt/llwlselftest\nType=tmpfs\nOptions=size=1M\n" >/run/systemd/system/mnt-llwlselftest.mount'
+		VM_ROOT systemctl daemon-reload
+		VM_ROOT systemctl start mnt-llwlselftest.mount
 		;;
 	widen-group)
 		# games, not sudo or docker. The mechanism being tested is "an account
@@ -247,8 +266,11 @@ SOURCES=(
 	'member|bespoke|getent group | cut --delimiter=: --fields=1,4'
 	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
 	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
-	# the middle of the unit name.
-	'unit|fail|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | grep "llwl" | tr -s " " | cut -d" " -f1,3; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
+	# the middle of the unit name. The cut runs before the grep so the match
+	# sees only the name and active-state columns: a unit whose description
+	# merely mentions llwl is not reported, and the state column is a fixed
+	# vocabulary that cannot contain it.
+	'unit|fail|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | tr -s " " | cut -d" " -f1,3 | grep "llwl"; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
 )
 
 # Which sources answer a privilege question rather than a tidiness one. They
