@@ -328,22 +328,40 @@ have_lvm() {
 	command -v vgs >/dev/null 2>&1 && command -v lvs >/dev/null 2>&1
 }
 
+# LVM will not even say whether a group exists to somebody who is not root, so
+# "I could not look" must not be allowed to read as "it is not there" -- the same
+# reasoning as account_expired. These three answer 2 for "cannot look" (still
+# false to `if`), after saying so on stderr. With no LVM tools installed there
+# is nothing to look at, which is an honest "no".
+_cannot_look_at_lvm() {
+	[[ $EUID -eq 0 ]] && return 1
+	sudo -n true 2>/dev/null && return 1
+	warn "cannot ask LVM about volume groups: that needs root and there is no sudo ticket. Run 'sudo -v' and try again -- until then \"it is not there\" cannot be trusted."
+	return 0
+}
+
 vg_exists() {
 	have_lvm || return 1
+	! _cannot_look_at_lvm || return 2
 	_as_root vgs --noheadings -o vg_name -- "$1" >/dev/null 2>&1 || return 1
 }
 
 lv_exists() {
 	have_lvm || return 1
+	! _cannot_look_at_lvm || return 2
 	_as_root lvs --noheadings -o lv_name -- "$1/$2" >/dev/null 2>&1 || return 1
 }
 
 # Free physical extents in a volume group, as a bare integer. A group that does
 # not exist has none, so it prints 0 rather than nothing: callers do arithmetic
 # on this. Extents, not megabytes, because that is the unit lvcreate -l takes.
+#
+# "Could not look" is NOT 0: it prints nothing and returns 2, so a caller can
+# tell a full group from a group it was not allowed to read.
 vg_free_extents() {
 	local n=''
 	if have_lvm; then
+		! _cannot_look_at_lvm || return 2
 		n=$(_as_root vgs --noheadings -o vg_free_count -- "$1" 2>/dev/null || true)
 		n=${n//[[:space:]]/}
 	fi

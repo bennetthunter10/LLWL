@@ -26,6 +26,9 @@ HOLDER=llwl-probe-holder
 TVG=llwlprobevg
 TLV=llwlprobelv
 SHADOW_PATH=/tmp/llwl-probe-path
+STUBS=/tmp/llwl-probe-stubs
+ERRF=/tmp/llwl-probe-err
+SUDOERS=/etc/sudoers.d/llwl-probe-tmp
 storage_cleanup() {
 	local dev
 	systemctl stop "$HOLDER.service" 2>/dev/null || true
@@ -44,7 +47,8 @@ storage_cleanup() {
 		done < <(losetup --noheadings -O NAME -j "$IMG" 2>/dev/null)
 	fi
 	rm -f "$IMG"
-	rm -rf "$MNT" "$SHADOW_PATH"
+	rm -rf "$MNT" "$SHADOW_PATH" "$STUBS"
+	rm -f "$SUDOERS" "$ERRF"
 	return 0
 }
 
@@ -175,6 +179,21 @@ is() {
 }
 # quietly CMD... -- run it for its exit status, discarding what it prints.
 quietly() { "$@" >/dev/null; }
+# as_u_probe CMD... -- run a common.sh function as the unprivileged $U, keeping
+# its stdout, stderr and exit status apart in P_OUT, P_ERR and P_RC.
+as_u_probe() {
+	P_RC=0
+	P_OUT=$(as_user "$U" "$BASH" -c "source '$HERE/../exercises/lib/common.sh'; \"\$@\"" _ "$@" 2>"$ERRF") || P_RC=$?
+	P_ERR=$(<"$ERRF")
+}
+# cannot_look DESCRIPTION -- after as_u_probe: exactly "I could not look".
+cannot_look() {
+	if ((P_RC == 2)) && [[ -z $P_OUT && $P_ERR == *"cannot "* ]]; then
+		pass "$1: rc 2, nothing on stdout, a warning on stderr"
+	else
+		fail "$1: rc=$P_RC stdout='$P_OUT' stderr='$P_ERR' (want rc 2, empty stdout, a warning)"
+	fi
+}
 # silent CMD... -- the probe must say nothing on stderr, whatever it answers.
 silent() {
 	local err
@@ -223,6 +242,21 @@ silent vg_exists "$TVG"
 silent lv_exists "$TVG" "$TLV"
 is "vg_free_extents of a missing VG" "$(vg_free_extents "$TVG" || true)" 0
 silent vg_free_extents "$TVG"
+# A group that is genuinely absent is a clean 0 with status 0; "could not look"
+# (below) is the other answer, and must differ from it.
+ok quietly vg_free_extents "$TVG"
+
+section "LVM probes cannot tell 'absent' from 'not allowed to look' -- they must say which"
+if command -v vgs >/dev/null 2>&1 && command -v lvs >/dev/null 2>&1; then
+	as_u_probe vg_exists "$TVG"
+	cannot_look "vg_exists as an unprivileged user with no sudo ticket"
+	as_u_probe lv_exists "$TVG" "$TLV"
+	cannot_look "lv_exists as an unprivileged user with no sudo ticket"
+	as_u_probe vg_free_extents "$TVG"
+	cannot_look "vg_free_extents as an unprivileged user with no sudo ticket"
+else
+	skip "no lvm2 here -- the cannot-look LVM tests are skipped"
+fi
 
 section "is_mountpoint"
 ok is_mountpoint /
@@ -288,6 +322,36 @@ is "scoped to the nested mount only" \
 	"$(deleted_files_held_open "$MNT/inner" || true)" "$holder_pid sleep $MNT/inner/c-held"
 no deleted_files_held_open /nonexistent/llwl
 silent deleted_files_held_open /nonexistent/llwl
+
+# The probe has two other branches that a root-only suite never reaches.
+# 1. Not root, no sudo ticket: it cannot see other processes' descriptors, and
+#    "nothing is held open" would be a lie. rc 2, a warning, nothing on stdout.
+as_u_probe deleted_files_held_open "$MNT"
+cannot_look "deleted_files_held_open as an unprivileged user with no sudo ticket"
+# 2. Not root, with sudo: the function body is shipped to a root shell with
+#    declare -f, which is the riskiest quoting in the file. The drop-in is
+#    removed again here and, should anything die first, by storage_cleanup.
+printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$U" >"$SUDOERS"
+chmod 0440 "$SUDOERS"
+visudo -cqf "$SUDOERS" || fail "test setup: sudoers drop-in did not validate"
+as_u_probe deleted_files_held_open "$MNT"
+rm -f "$SUDOERS"
+is "via sudo: same line as the root branch" "$P_OUT" "$holder_pid sleep $MNT/a-held"
+is "via sudo: exit 0, quiet" "$P_RC/$P_ERR" "0/"
+if [[ ! -e $SUDOERS ]]; then pass "the sudoers drop-in is gone again"; else fail "sudoers drop-in survived"; fi
+
+# lsof is not on a stock Ubuntu but a later task installs it on this machine,
+# after which "simplifying" the probe to `lsof +L1` would pass everything above.
+# Put a hostile lsof first on PATH: it records that it was called, fails loudly,
+# and the probe must neither call it nor lose its answer.
+mkdir -p "$STUBS"
+printf '#!/bin/sh\ntouch %s/lsof-was-called\necho "lsof stub: do not call me" >&2\nexit 99\n' "$STUBS" >"$STUBS/lsof"
+chmod +x "$STUBS/lsof"
+stub_out=$(PATH="$STUBS:$PATH" deleted_files_held_open "$MNT" 2>"$ERRF" || true)
+is "with a failing lsof first on PATH the probe still answers" "$stub_out" "$holder_pid sleep $MNT/a-held"
+is "...and wrote nothing to stderr" "$(<"$ERRF")" ""
+if [[ ! -e $STUBS/lsof-was-called ]]; then pass "lsof was never invoked"; else fail "deleted_files_held_open called lsof"; fi
+
 systemctl stop "$HOLDER.service"
 is "nothing held once the holder is stopped" "$(deleted_files_held_open "$MNT" || true)" ""
 no deleted_files_held_open "$MNT"
@@ -323,20 +387,25 @@ if command -v vgs >/dev/null 2>&1 && command -v lvs >/dev/null 2>&1; then
 	pvcreate -q "$LOOP" >/dev/null
 	vgcreate -q "$TVG" "$LOOP" >/dev/null
 	# lvcreate zeroes the new LV through its /dev node, which udev creates; on a
-	# cold machine it has occasionally lost that race ("device not cleared").
+	# cold machine it has lost that race three times in ~16 runs ("device not
+	# cleared"), even after udevadm settle. These LVs are never read for content,
+	# so skip the zeroing (-Zn -Wn) rather than retry, and wait for the node
+	# before mkfs.
 	udevadm settle
 	ok vg_exists "$TVG"
 	no lv_exists "$TVG" "$TLV"
 	free0=$(vg_free_extents "$TVG" || true)
 	if [[ $free0 =~ ^[0-9]+$ ]] && ((free0 > 8)); then pass "vg_free_extents prints a count ($free0)"; else fail "vg_free_extents printed '$free0'"; fi
-	lvcreate -q -y -n "$TLV" -l 8 "$TVG" >/dev/null
+	lvcreate -q -y -Zn -Wn -n "$TLV" -l 8 "$TVG" >/dev/null
 	ok lv_exists "$TVG" "$TLV"
 	no lv_exists "$TVG" nosuchlv
 	no lv_exists nosuchvg "$TLV"
 	silent lv_exists "$TVG" nosuchlv
 	is "vg_free_extents drops by exactly the extents allocated" "$(vg_free_extents "$TVG" || true)" $((free0 - 8))
-	lvcreate -q -y -n "${TLV}2" -l 100%FREE "$TVG" >/dev/null
+	lvcreate -q -y -Zn -Wn -n "${TLV}2" -l 100%FREE "$TVG" >/dev/null
 	is "vg_free_extents is 0 for a full VG" "$(vg_free_extents "$TVG" || true)" 0
+	udevadm settle
+	for _ in {1..50}; do [[ -e /dev/$TVG/$TLV ]] && break; sleep 0.1; done
 	mkfs.ext4 -q "/dev/$TVG/$TLV"
 	mount "/dev/$TVG/$TLV" "$MNT"
 	is "fs_of names the logical volume's mapper node" "$(fs_of "$MNT" || true)" "/dev/mapper/$TVG-$TLV"
