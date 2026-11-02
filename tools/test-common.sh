@@ -15,7 +15,41 @@ source "$HERE/../exercises/lib/common.sh"
 U=llwltmpa
 V=llwltmpb
 D=/tmp/llwl-probe-dir
+
+# Storage state the tests below build. Loop devices, volume groups and device-
+# mapper nodes belong to the HOST kernel, not to this machine -- they survive
+# `orb delete` and show up on the Mac -- so everything here is named, found by
+# that name, and reaped on every exit path, including a run that died halfway.
+IMG=/tmp/llwl-probe.img
+MNT=/tmp/llwl-probe-mnt
+HOLDER=llwl-probe-holder
+TVG=llwlprobevg
+TLV=llwlprobelv
+SHADOW_PATH=/tmp/llwl-probe-path
+storage_cleanup() {
+	local dev
+	systemctl stop "$HOLDER.service" 2>/dev/null || true
+	systemctl reset-failed "$HOLDER.service" 2>/dev/null || true
+	umount -R "$MNT" 2>/dev/null || true
+	if command -v vgs >/dev/null 2>&1; then
+		vgchange -an "$TVG" >/dev/null 2>&1 || true
+		lvremove -qff "$TVG" >/dev/null 2>&1 || true
+		vgremove -qff "$TVG" >/dev/null 2>&1 || true
+	fi
+	if [[ -e $IMG ]]; then
+		while read -r dev; do
+			[[ -n $dev ]] || continue
+			pvremove -qff -y "$dev" >/dev/null 2>&1 || true
+			losetup -d "$dev" 2>/dev/null || true
+		done < <(losetup --noheadings -O NAME -j "$IMG" 2>/dev/null)
+	fi
+	rm -f "$IMG"
+	rm -rf "$MNT" "$SHADOW_PATH"
+	return 0
+}
+
 cleanup() {
+	storage_cleanup
 	delete_user "$U" || true
 	delete_user "$V" || true
 	groupdel llwltmpg 2>/dev/null || true
@@ -129,5 +163,214 @@ if have_working_acls /tmp; then
 else
 	skip "no ACL support here -- tier 4 will skip, which is the point"
 fi
+
+# ---------------------------------------------------------------------------
+# Storage probes. Same contract as the account probes: 1 for "no", quiet and
+# safe when the thing is absent, callable inside `if`.
+# ---------------------------------------------------------------------------
+
+# is DESCRIPTION GOT WANT -- compare a probe's printed answer.
+is() {
+	if [[ $2 == "$3" ]]; then pass "$1"; else fail "$1 -- got '$2', want '$3'"; fi
+}
+# quietly CMD... -- run it for its exit status, discarding what it prints.
+quietly() { "$@" >/dev/null; }
+# silent CMD... -- the probe must say nothing on stderr, whatever it answers.
+silent() {
+	local err
+	err=$("$@" 2>&1 >/dev/null || true)
+	if [[ -z $err ]]; then pass "quiet: $*"; else fail "$* leaked to stderr: $err"; fi
+}
+
+# Several checks below assert that a probe prints NOTHING. A probe that does not
+# exist prints nothing too, so pin that every one of them is a real function.
+section "storage probes exist"
+for probe in have_lvm vg_exists lv_exists vg_free_extents loop_device_for is_mountpoint \
+	fs_of deleted_files_held_open fstab_lines_missing_nofail; do
+	if declare -F "$probe" >/dev/null; then pass "$probe is defined"; else fail "$probe is not defined"; fi
+done
+
+section "have_lvm"
+# Not asserted false on a stock machine: lvm2 gets installed here later and
+# that assertion would flip for a reason unrelated to the code. Shadow PATH.
+mkdir -p "$SHADOW_PATH/none" "$SHADOW_PATH/vgs-only" "$SHADOW_PATH/both"
+for t in vgs-only both; do printf '#!/bin/sh\nexit 0\n' >"$SHADOW_PATH/$t/vgs"; done
+printf '#!/bin/sh\nexit 0\n' >"$SHADOW_PATH/both/lvs"
+chmod +x "$SHADOW_PATH"/*/vgs "$SHADOW_PATH/both/lvs"
+no env PATH="$SHADOW_PATH/none" "$BASH" -c "source '$HERE/../exercises/lib/common.sh'; have_lvm"
+no env PATH="$SHADOW_PATH/vgs-only" "$BASH" -c "source '$HERE/../exercises/lib/common.sh'; have_lvm"
+ok env PATH="$SHADOW_PATH/both" "$BASH" -c "source '$HERE/../exercises/lib/common.sh'; have_lvm"
+if command -v vgs >/dev/null 2>&1 && command -v lvs >/dev/null 2>&1; then
+	ok have_lvm
+else
+	skip "lvm2 is not installed here -- the real have_lvm and the VG tests below are skipped"
+fi
+
+# With no LVM tools at all, every LVM probe is a quiet no, and the free-extent
+# count is still a number.
+shadowed() { env PATH="$SHADOW_PATH/none" "$BASH" -c "source '$HERE/../exercises/lib/common.sh'; \"\$@\"" _ "$@"; }
+no shadowed vg_exists "$TVG"
+no shadowed lv_exists "$TVG" "$TLV"
+silent shadowed vg_exists "$TVG"
+silent shadowed lv_exists "$TVG" "$TLV"
+is "vg_free_extents without LVM tools" "$(shadowed vg_free_extents "$TVG" || true)" 0
+silent shadowed vg_free_extents "$TVG"
+
+section "LVM probes for a volume group that does not exist"
+no vg_exists "$TVG"
+no lv_exists "$TVG" "$TLV"
+silent vg_exists "$TVG"
+silent lv_exists "$TVG" "$TLV"
+is "vg_free_extents of a missing VG" "$(vg_free_extents "$TVG" || true)" 0
+silent vg_free_extents "$TVG"
+
+section "is_mountpoint"
+ok is_mountpoint /
+no is_mountpoint /etc
+no is_mountpoint /nonexistent/llwl
+silent is_mountpoint /nonexistent/llwl
+
+section "loop_device_for, fs_of and is_mountpoint against a real loop device"
+truncate -s 128M "$IMG"
+is "loop_device_for an unattached file prints nothing" "$(loop_device_for "$IMG" || true)" ""
+no loop_device_for "$IMG"
+no loop_device_for /nonexistent/llwl.img
+silent loop_device_for /nonexistent/llwl.img
+LOOP=$(losetup --find --show "$IMG")
+is "loop_device_for finds the attached device" "$(loop_device_for "$IMG" || true)" "$LOOP"
+ok quietly loop_device_for "$IMG"
+
+mkfs.ext4 -q "$LOOP"
+mkdir -p "$MNT"
+mount "$LOOP" "$MNT"
+ok is_mountpoint "$MNT"
+mkdir "$MNT/sub"
+no is_mountpoint "$MNT/sub"
+is "fs_of the mountpoint" "$(fs_of "$MNT" || true)" "$LOOP"
+is "fs_of a directory inside it" "$(fs_of "$MNT/sub" || true)" "$LOOP"
+root_src=$(fs_of / || true)
+if [[ -n $root_src && $root_src != "$LOOP" && $root_src != *'['* ]]; then
+	pass "fs_of / is a bare device, not the loop mount ($root_src)"
+else
+	fail "fs_of / returned '$root_src'"
+fi
+is "fs_of a path that does not exist prints nothing" "$(fs_of /nonexistent/llwl || true)" ""
+no fs_of /nonexistent/llwl
+silent fs_of /nonexistent/llwl
+
+section "deleted_files_held_open"
+# One holder, five descriptors:
+#   a  on the ext4 mount, deleted, opened twice  -> one line, not two
+#   b  on the root filesystem, deleted           -> not on the mount
+#   c  on a tmpfs mounted INSIDE the mount       -> a different filesystem, so not this mount's
+#   d  on the ext4 mount, NOT deleted            -> not "deleted"
+mkdir "$MNT/inner"
+mount -t tmpfs tmpfs "$MNT/inner"
+printf 'a\n' >"$MNT/a-held"
+printf 'b\n' >"$D/b-held"
+printf 'c\n' >"$MNT/inner/c-held"
+printf 'd\n' >"$MNT/d-live"
+no deleted_files_held_open "$MNT"
+silent deleted_files_held_open "$MNT"
+systemd-run --quiet --collect --unit="$HOLDER" \
+	sh -c "exec 3<'$MNT/a-held' 4<'$D/b-held' 5<'$MNT/inner/c-held' 6<'$MNT/d-live' 7<'$MNT/a-held'; exec sleep 600"
+holder_pid=$(systemctl show -p MainPID --value "$HOLDER.service")
+for _ in {1..50}; do
+	[[ -e /proc/$holder_pid/fd/7 ]] && break
+	sleep 0.1
+done
+[[ -e /proc/$holder_pid/fd/7 ]] || fail "test setup: holder $holder_pid never opened its files"
+rm -f "$MNT/a-held" "$D/b-held" "$MNT/inner/c-held"
+is "held-open deleted file on the mount, once, as 'pid command path'" \
+	"$(deleted_files_held_open "$MNT" || true)" "$holder_pid sleep $MNT/a-held"
+ok quietly deleted_files_held_open "$MNT"
+is "scoped to the nested mount only" \
+	"$(deleted_files_held_open "$MNT/inner" || true)" "$holder_pid sleep $MNT/inner/c-held"
+no deleted_files_held_open /nonexistent/llwl
+silent deleted_files_held_open /nonexistent/llwl
+systemctl stop "$HOLDER.service"
+is "nothing held once the holder is stopped" "$(deleted_files_held_open "$MNT" || true)" ""
+no deleted_files_held_open "$MNT"
+is "nothing held on the nested mount either" "$(deleted_files_held_open "$MNT/inner" || true)" ""
+umount "$MNT/inner"
+umount "$MNT"
+no is_mountpoint "$MNT"
+
+section "fstab_lines_missing_nofail"
+FSTAB=$D/fstab
+cat >"$FSTAB" <<'EOF'
+# /dev/mapper/llwlvg-data commented out, no nofail
+UUID=1111 / ext4 defaults 0 1
+/dev/mapper/llwlvg-data /srv/data ext4 defaults 0 2
+/dev/mapper/llwlvg-logs /srv/logs ext4 defaults,nofail 0 2
+/dev/mapper/llwlvg-misc /srv/misc ext4 defaults,nofailsafe 0 2
+EOF
+is "flags only the matching line that lacks nofail" \
+	"$(fstab_lines_missing_nofail 'llwlvg-(data|logs)' "$FSTAB" || true)" \
+	"/dev/mapper/llwlvg-data /srv/data ext4 defaults 0 2"
+ok quietly fstab_lines_missing_nofail 'llwlvg-data' "$FSTAB"
+no fstab_lines_missing_nofail 'llwlvg-logs' "$FSTAB"
+ok quietly fstab_lines_missing_nofail 'llwlvg-misc' "$FSTAB"
+no fstab_lines_missing_nofail 'no-such-line' "$FSTAB"
+no fstab_lines_missing_nofail 'llwlvg' /nonexistent/fstab
+silent fstab_lines_missing_nofail 'llwlvg' /nonexistent/fstab
+no fstab_lines_missing_nofail 'llwl-no-such-pattern-xyzzy'
+silent fstab_lines_missing_nofail 'llwl-no-such-pattern-xyzzy'
+
+section "LVM probes against a real volume group"
+if command -v vgs >/dev/null 2>&1 && command -v lvs >/dev/null 2>&1; then
+	wipefs -a -q "$LOOP"
+	pvcreate -q "$LOOP" >/dev/null
+	vgcreate -q "$TVG" "$LOOP" >/dev/null
+	# lvcreate zeroes the new LV through its /dev node, which udev creates; on a
+	# cold machine it has occasionally lost that race ("device not cleared").
+	udevadm settle
+	ok vg_exists "$TVG"
+	no lv_exists "$TVG" "$TLV"
+	free0=$(vg_free_extents "$TVG" || true)
+	if [[ $free0 =~ ^[0-9]+$ ]] && ((free0 > 8)); then pass "vg_free_extents prints a count ($free0)"; else fail "vg_free_extents printed '$free0'"; fi
+	lvcreate -q -y -n "$TLV" -l 8 "$TVG" >/dev/null
+	ok lv_exists "$TVG" "$TLV"
+	no lv_exists "$TVG" nosuchlv
+	no lv_exists nosuchvg "$TLV"
+	silent lv_exists "$TVG" nosuchlv
+	is "vg_free_extents drops by exactly the extents allocated" "$(vg_free_extents "$TVG" || true)" $((free0 - 8))
+	lvcreate -q -y -n "${TLV}2" -l 100%FREE "$TVG" >/dev/null
+	is "vg_free_extents is 0 for a full VG" "$(vg_free_extents "$TVG" || true)" 0
+	mkfs.ext4 -q "/dev/$TVG/$TLV"
+	mount "/dev/$TVG/$TLV" "$MNT"
+	is "fs_of names the logical volume's mapper node" "$(fs_of "$MNT" || true)" "/dev/mapper/$TVG-$TLV"
+	umount "$MNT"
+	lvremove -qf "$TVG" >/dev/null
+	no lv_exists "$TVG" "$TLV"
+	vgremove -qf "$TVG" >/dev/null
+	no vg_exists "$TVG"
+	is "vg_free_extents is back to 0 once the VG is gone" "$(vg_free_extents "$TVG" || true)" 0
+	pvremove -qf "$LOOP" >/dev/null
+else
+	skip "no lvm2 here -- the real-volume-group probe tests are skipped"
+fi
+
+# `no` accepts any non-zero status, but callers (and `set -e` scripts that
+# test `$?`) were promised 1 -- vgs says 5, mountpoint says 32.
+section "an absent subject answers exactly 1"
+exits_1() {
+	local rc=0
+	"$@" >/dev/null 2>&1 || rc=$?
+	if ((rc == 1)); then pass "exit 1: $*"; else fail "$* exited $rc, want 1"; fi
+}
+exits_1 vg_exists nosuchvg
+exits_1 lv_exists nosuchvg nosuchlv
+exits_1 shadowed vg_exists nosuchvg
+exits_1 is_mountpoint /etc
+exits_1 loop_device_for /nonexistent/llwl.img
+exits_1 fs_of /nonexistent/llwl
+exits_1 deleted_files_held_open /nonexistent/llwl
+exits_1 fstab_lines_missing_nofail x /nonexistent/fstab
+
+section "loop device is released"
+losetup -d "$LOOP"
+is "loop_device_for finds nothing once detached" "$(loop_device_for "$IMG" || true)" ""
+no loop_device_for "$IMG"
 
 finish

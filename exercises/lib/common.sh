@@ -299,3 +299,143 @@ have_working_acls() {
 	sudo -n rm -f -- "$probe" 2>/dev/null || true
 	return $rc
 }
+
+# ---------------------------------------------------------------------------
+# Inspecting storage
+#
+# Lab 3 onwards the question is no longer "what are the permissions" but "what
+# is this disk made of, and where did the space go". Same rules as the account
+# probes above: every probe returns 1 for "no", says nothing on stderr when the
+# thing it was asked about is absent, and is meant to be called inside an `if`.
+#
+# LVM and /proc/<pid>/fd both want root. Like the sudo probes, these use
+# `sudo -n` when the caller is not root, so a missing ticket is an answer and
+# not a hang -- see the note above can_user_read about running `sudo -v` first.
+# ---------------------------------------------------------------------------
+
+# Run a command as root, from root or through a sudo ticket already in hand.
+_as_root() {
+	if [[ $EUID -eq 0 ]]; then
+		"$@"
+	else
+		sudo -n "$@"
+	fi
+}
+
+# LVM is an optional package (lvm2). Everything below that asks LVM a question
+# checks this first, so a machine without it answers "no" rather than "not found".
+have_lvm() {
+	command -v vgs >/dev/null 2>&1 && command -v lvs >/dev/null 2>&1
+}
+
+vg_exists() {
+	have_lvm || return 1
+	_as_root vgs --noheadings -o vg_name -- "$1" >/dev/null 2>&1 || return 1
+}
+
+lv_exists() {
+	have_lvm || return 1
+	_as_root lvs --noheadings -o lv_name -- "$1/$2" >/dev/null 2>&1 || return 1
+}
+
+# Free physical extents in a volume group, as a bare integer. A group that does
+# not exist has none, so it prints 0 rather than nothing: callers do arithmetic
+# on this. Extents, not megabytes, because that is the unit lvcreate -l takes.
+vg_free_extents() {
+	local n=''
+	if have_lvm; then
+		n=$(_as_root vgs --noheadings -o vg_free_count -- "$1" 2>/dev/null || true)
+		n=${n//[[:space:]]/}
+	fi
+	[[ $n =~ ^[0-9]+$ ]] || n=0
+	printf '%s\n' "$n"
+}
+
+# The loop device(s) a file is attached to, one per line, or nothing and 1.
+loop_device_for() {
+	local out
+	out=$(losetup --noheadings -O NAME -j "$1" 2>/dev/null) || return 1
+	out=$(awk 'NF { print $1 }' <<<"$out")
+	[[ -n $out ]] || return 1
+	printf '%s\n' "$out"
+}
+
+is_mountpoint() { mountpoint -q -- "$1" 2>/dev/null || return 1; }
+
+# The device the filesystem holding PATH is mounted from. PATH need not be the
+# mountpoint itself. findmnt appends the subvolume or bind-mounted directory in
+# brackets for some roots (/dev/vdb1[/scon/...]); that is not part of the device.
+fs_of() {
+	local src
+	src=$(findmnt -n -o SOURCE --target "$1" 2>/dev/null) || return 1
+	src=${src%%\[*}
+	[[ -n $src ]] || return 1
+	printf '%s\n' "$src"
+}
+
+# The walk itself, split out so it can be handed to a root shell whole. Prints
+# "pid command path" once per file, for every deleted file some process holds
+# open on the same filesystem as $1.
+#
+# This is what `lsof +L1` reports, done without lsof: the README teaches lsof
+# because that is what people reach for, but it is not installed on a stock
+# Ubuntu and the checker has to work before the learner has installed it. A
+# deleted file still held open is a symlink in /proc/<pid>/fd whose target ends
+# in " (deleted)".
+#
+# "On the same filesystem" is decided by device number, not by path prefix. A
+# prefix would blame /srv/data for a file on a different filesystem mounted at
+# /srv/data/sub, and would miss a file reached through a bind mount.
+_held_open_walk() {
+	local mnt=$1 dev fd target pid comm line found=1
+	local -A seen=()
+	dev=$(stat -c '%d' -- "$mnt" 2>/dev/null) || return 1
+	while IFS= read -r fd; do
+		target=$(readlink -- "$fd" 2>/dev/null) || continue
+		[[ $(stat -L -c '%d' -- "$fd" 2>/dev/null) == "$dev" ]] || continue
+		pid=${fd#/proc/}
+		pid=${pid%%/*}
+		comm=$(cat -- "/proc/$pid/comm" 2>/dev/null) || continue
+		line="$pid $comm ${target% (deleted)}"
+		[[ -z ${seen[$line]:-} ]] || continue
+		seen[$line]=1
+		printf '%s\n' "$line"
+		found=0
+	done < <(find /proc/[0-9]*/fd -maxdepth 1 -type l -lname '* (deleted)' 2>/dev/null)
+	return $found
+}
+
+# Prints "pid command path" for each deleted file still held open on the
+# filesystem holding $1, and returns 0; prints nothing and returns 1 if there is
+# none. Answers 2 when it cannot look: other people's descriptors need root, and
+# "nothing is held open" would be the wrong thing to claim without it (compare
+# account_expired).
+deleted_files_held_open() {
+	if [[ $EUID -eq 0 ]]; then
+		_held_open_walk "$1"
+	elif sudo -n true 2>/dev/null; then
+		sudo -n bash -c "$(declare -f _held_open_walk); _held_open_walk \"\$1\"" _ "$1"
+	else
+		warn "cannot look for deleted files held open: that needs root and there is no sudo ticket. Run 'sudo -v' and try again -- until then \"nothing is held open\" cannot be trusted."
+		return 2
+	fi
+}
+
+# Lines of FSTAB (default /etc/fstab) that match the extended regex PATTERN and
+# do not carry the nofail option. Comments and blank lines never count. Without
+# nofail a missing device drops the machine into emergency mode at boot, which
+# is the one place a learner cannot easily fix it. Returns 1 if there are none.
+fstab_lines_missing_nofail() {
+	local pattern=$1 file=${2:-/etc/fstab} line found=1
+	local -a fields
+	[[ -r $file ]] || return 1
+	while IFS= read -r line || [[ -n $line ]]; do
+		[[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+		[[ $line =~ $pattern ]] || continue
+		read -ra fields <<<"$line"
+		[[ ",${fields[3]:-}," == *,nofail,* ]] && continue
+		printf '%s\n' "$line"
+		found=0
+	done <"$file"
+	return $found
+}
