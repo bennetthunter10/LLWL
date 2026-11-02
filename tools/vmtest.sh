@@ -95,6 +95,10 @@ SELFTEST_CATALOGUE=(
 	'leak-unit|after-teardown|leave a dangling enablement symlink in /etc/systemd/system/multi-user.target.wants/, the way a teardown that removes a unit file but forgets to run systemctl disable does'
 	'leak-group|after-teardown|leave a group behind, which only the group set difference can catch: no path glob covers the group database'
 	'leak-account|after-teardown|leave an account behind whose name does NOT begin with llwl, so the leftover sweep cannot see it and only the passwd set difference can'
+	'leak-masked|after-teardown|mask a system unit. The symlink it leaves is not llwl-named, so no path glob reaches it and only the unit source can'
+	'leak-sudoers|after-teardown|drop a file into /etc/sudoers.d whose name does not begin with llwl-, invisible to the sudoers glob. It holds a comment and grants nothing: detection is by name and hash, so a harmless file proves the same thing as a dangerous one'
+	'leak-setuid|after-teardown|leave a setuid binary in /usr/local/bin, a directory no path glob covers'
+	'widen-group|after-teardown|add an existing account to an existing group, which creates no file anywhere and shows up only as a changed member roster'
 )
 
 selftest_usage() {
@@ -126,6 +130,10 @@ selftest_cleanup() {
 	VM_ROOT rm -f /etc/systemd/system/multi-user.target.wants/llwl-selftest-ghost.service >/dev/null 2>&1 || true
 	VM_ROOT groupdel llwl-selftest-ghost >/dev/null 2>&1 || true
 	VM_ROOT userdel --force --remove selftestghost >/dev/null 2>&1 || true
+	VM_ROOT systemctl unmask e2scrub_reap.service >/dev/null 2>&1 || true
+	VM_ROOT rm -f /etc/sudoers.d/zz-llwlselftest >/dev/null 2>&1 || true
+	VM_ROOT rm -f /usr/local/bin/llwlselftestghost >/dev/null 2>&1 || true
+	VM_ROOT gpasswd -d nobody games >/dev/null 2>&1 || true
 }
 
 fire_sabotage() {
@@ -146,6 +154,28 @@ fire_sabotage() {
 		# caught by the group difference first, and this sabotage is here to
 		# make the passwd difference prove itself on its own.
 		VM_ROOT useradd --no-create-home --no-user-group --gid nogroup selftestghost
+		;;
+	leak-masked)
+		# e2scrub_reap is present on a stock Ubuntu and harmless to mask on a
+		# disposable machine. Masking into /etc rather than --runtime on
+		# purpose: a runtime mask would vanish at reboot and this needs to be
+		# the durable kind.
+		VM_ROOT systemctl mask e2scrub_reap.service
+		;;
+	leak-sudoers)
+		VM_ROOT bash -c 'printf "# llwl selftest marker, grants nothing\n" >/etc/sudoers.d/zz-llwlselftest'
+		VM_ROOT chmod 0440 /etc/sudoers.d/zz-llwlselftest
+		;;
+	leak-setuid)
+		VM_ROOT cp /bin/true /usr/local/bin/llwlselftestghost
+		VM_ROOT chmod u+s /usr/local/bin/llwlselftestghost
+		;;
+	widen-group)
+		# games, not sudo or docker. The mechanism being tested is "an account
+		# joined a group that already existed", and it is identical whichever
+		# group that is; picking a powerful one would grant real privilege on
+		# the machine for the rest of the run to prove nothing extra.
+		VM_ROOT gpasswd -a nobody games
 		;;
 	*) fatal "sabotage $1 is in the catalogue but has no implementation" ;;
 	esac
