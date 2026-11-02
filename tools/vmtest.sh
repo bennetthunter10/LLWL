@@ -195,6 +195,14 @@ sabotage() {
 SOURCES=(
 	'group|bespoke|getent group | cut --delimiter=: --fields=1'
 	'passwd|bespoke|getent passwd | cut --delimiter=: --fields=1'
+	# sha256sum prints the hash, two spaces, then the path, so the cut keeps
+	# the first twelve hash characters and everything from the second space
+	# on. Deliberately written without a dollar anywhere: a shell variable
+	# here would be expanded by the machine, not by this script, and the
+	# difference is invisible to a reader skimming the registry.
+	'sudoersd|note|sha256sum /etc/sudoers.d/* 2>/dev/null | cut -c1-12,66- | sed "s|/etc/sudoers.d/||" | sort -k2'
+	'setuid|note|find / -xdev -perm /6000 -type f -printf "%M %p\n" 2>/dev/null | sort'
+	'member|note|getent group | cut --delimiter=: --fields=1,4'
 	'unit|note|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | grep "^llwl" | tr -s " " | cut -d" " -f1,3; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
 )
 
@@ -229,11 +237,18 @@ cleanup() {
 trap cleanup EXIT
 
 # snapshot <moment> -- record every source as it stands right now.
+#
+# Root, unlike almost everything else here. A snapshot is pure observation, and
+# an observer that cannot read /etc/sudoers.d (0440, root-only) or descend into
+# a root-only directory does not report less -- it reports nothing, silently,
+# and looks exactly like a clean machine. Measured before deciding: as the
+# ordinary user the sudoers hashes came back empty with "Permission denied" on
+# stderr, which the pipeline discards.
 snapshot() {
 	local moment=$1 entry
 	for entry in "${SOURCES[@]}"; do
 		source_fields "$entry"
-		VM bash -c "$SRC_CMD" >"$SNAPDIR/$moment.$SRC_NAME"
+		VM_ROOT bash -c "$SRC_CMD" >"$SNAPDIR/$moment.$SRC_NAME"
 	done
 }
 
@@ -278,9 +293,6 @@ LEFTOVER_GLOBS=(
 # stops the PASS at the end meaning more than it has earned, and it is the
 # to-do list for making it mean more.
 UNMEASURED=(
-	'group membership granted to accounts that already existed'
-	'what a sudoers drop-in grants: only the presence of /etc/sudoers.d/llwl-* is seen, never its contents'
-	'setuid and setgid bits, anywhere'
 	'ACLs, on any path'
 	'Docker containers, images, networks and volumes'
 	'NFS exports, and anything mounted'
