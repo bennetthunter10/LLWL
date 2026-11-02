@@ -261,13 +261,10 @@ can be overruled while reading.
    make the lab unpassable. LLWL-related problems are `FAIL`; anything else is reported as a note
    and does not affect the verdict.
 
-6. **`solutions/bennett.sh` settles and retries around `lvcreate`.** The measured rough edge below
-   bites hardest in the harness, which installs `lvm2` at step 0.5 and then runs `setup.sh` and the
-   solution seconds later — exactly the window where it failed by hand. The human path has tier 1
-   buying time; the harness path has nothing, so the reference solution runs `udevadm settle` and
-   retries once. **This mitigation is not yet measured, and measuring it is the first task of
-   implementation** — if `settle` does not fix it, the root cause needs finding before the lab can
-   have a reliable reference solution.
+6. **`solutions/bennett.sh` works around the cold device-mapper flake — and `udevadm settle` is
+   NOT the way.** This was measured after the first draft said it would be, and the draft was
+   wrong. See *The cold device-mapper flake* below for what actually happens and what the
+   reference solution must do.
 
 ## Harness work this lab requires
 
@@ -285,6 +282,68 @@ after it.
    it. The matching line comes off `UNMEASURED` only in the commit that adds it.
 4. New source commands must tolerate a machine with no `lvm2` installed, since labs 1 and 2 run on
    one.
+5. **Step 0 must clear lab-owned LVM and loop state.** Unlike users and groups, this state is
+   global to the Mac and is not destroyed with the machine. Same allow-list rules as teardown:
+   only `llwlvg`, only loop devices backed by the lab's own image file.
+
+## The cold device-mapper flake
+
+Measured, after the first draft of this document guessed at a fix and guessed wrong.
+
+The **first** logical volume created after the host kernel's device-mapper has been idle fails:
+
+    # lvcreate --size 100M --name alpha llwlvg
+    Failed to open llwlvg/alpha for wiping and zeroing.
+    Aborting. Failed to wipe start of new LV.          exit 5
+
+`lvcreate` creates the mapping, then tries to open `/dev/llwlvg/alpha` to zero its first blocks,
+and the device node is not there yet. What was tried:
+
+| Attempted fix | Result |
+|---|---|
+| `udevadm settle` then retry | **fails**, exit 5, identical error |
+| `udevadm control --reload-rules` + `udevadm trigger` | inconclusive — test was contaminated, see below |
+| plain retry of the same command | **fails** — it failed twice in a row by hand |
+| `lvcreate --zero n` | **works**, with `WARNING: Logical volume llwlvg/alpha not zeroed` |
+| any `lvcreate` afterwards | **works** — once one device exists, the problem is gone |
+
+So the reference solution must not rely on settling or on retrying alone. It should retry, and
+fall back to `--zero n`, treating the warning as acceptable. This is a development-environment
+artefact rather than a lesson: Luke is on his own Ubuntu box, where device-mapper is normally warm
+from boot, so the README gets a short troubleshooting note and not a tier.
+
+## OrbStack machines share loop devices, device-mapper and LVM
+
+The larger finding, and it was an accident — a second probe machine saw the first machine's volume
+group:
+
+    settleprobe2 # vgs
+      VG     #PV #LV #SN Attr   VSize   VFree
+      llwlvg   2   2   0 wz--n- 248.00m 88.00m
+
+    settleprobe2 # dmsetup ls
+      llwlvg-alpha  (252:0)
+      llwlvg-beta   (252:1)
+
+Neither the volume group nor those mappings were created on that machine. OrbStack machines share
+the host kernel, so loop devices, device-mapper mappings and therefore LVM metadata are **global
+to the Mac**, not per-machine. This also invalidated the udev-reload test above, which is why that
+row says inconclusive.
+
+Consequences, all for the harness rather than for Luke:
+
+1. **This state survives `orb delete`.** A leaked volume group is not cleaned up by destroying the
+   test machine, which is the assumption every other lab has been able to make.
+2. **`tools/vmtest.sh` step 0 must clear lab-owned LVM and loop state**, not just `llwl*` users and
+   groups, or a leak from one run poisons the baseline of the next.
+3. **The new `lvm` and `loop` sources measure host-global state.** Fine for a pre-versus-final
+   diff inside one run, and it must be written down, because the sources are not measuring what a
+   reader would assume.
+4. **Two concurrent `vmtest.sh` runs would collide** on the name `llwlvg`. Out of scope to fix;
+   worth a line in `tools/README.md`.
+5. **`teardown.sh` removing `llwlvg` affects the whole Mac.** The allow-list discipline carried
+   from lab 2 is not ceremony here — a `vgremove` that trusted a corrupted manifest would reach
+   past the disposable machine it was running in.
 
 ## Verified on real hardware before writing this
 
@@ -305,11 +364,9 @@ machine, which was deleted afterwards.
 | systemd `.mount` unit, escaped name | yes — `systemd-analyze verify` clean, mounts, `findmnt --verify` clean |
 | the whole stack tears down without residue | yes — no VGs, no loop devices, `/dev/mapper` back to `control` only |
 
-**One rough edge found.** The first `lvcreate` after installing `lvm2` failed twice with
-`/dev/llwlvg/alpha: not found: device not cleared`. The identical command succeeded about a minute
-later on a freshly emptied VG, so it is a settling problem in the first moments after install, not
-a property of the name or the size. See call 6: the mitigation is designed but **not yet
-measured**, and measuring it comes first.
+The rough edge first seen here — `lvcreate` failing with `device not cleared` — was chased down
+afterwards and has its own section above, along with a second finding about shared kernel state
+that the chase turned up.
 
 ## Deliverables asked of Luke
 
