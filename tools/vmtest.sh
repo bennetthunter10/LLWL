@@ -305,6 +305,12 @@ SOURCES=(
 	# Keyed on llwl anywhere in target, source or type; the mountpoint of a
 	# lab need not carry the name if the device or source does.
 	'mount|fail|findmnt --noheadings --raw --output TARGET,SOURCE,FSTYPE 2>/dev/null | grep llwl | sort'
+	# Volume groups and logical volumes, by name. Host-global like loop: device-
+	# mapper and LVM metadata belong to the shared kernel. Both commands are
+	# silenced and the braces end in a pipeline whose last stage always exits 0,
+	# so a machine without lvm2 (labs 1 and 2) prints nothing and succeeds.
+	# Note mode until a lab installs lvm2 and a sabotage can be watched failing.
+	'lvm|note|{ vgs --noheadings --options vg_name 2>/dev/null; lvs --noheadings --options vg_name,lv_name 2>/dev/null; } | sed "s/^ *//" | tr -s " " | sort'
 	'unit|fail|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | tr -s " " | cut -d" " -f1,3 | grep "llwl"; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
 )
 
