@@ -102,6 +102,8 @@ SELFTEST_CATALOGUE=(
 	'leak-setuid|after-teardown|leave a setuid binary in /usr/local/bin, a directory no path glob covers'
 	'leak-mountunit|after-teardown|leave an inert file named srv-llwl\x2dstorage-alpha.mount in /etc/systemd/system, the canonical name of a mount unit for /srv/llwl-storage/alpha. It does not begin with llwl, so it is invisible to a glob or unit filter anchored at the start of the name'
 	'leak-runtime-unit|after-teardown|leave an ACTIVE tmpfs mount unit, mnt-llwlselftest.mount, defined in /run/systemd/system and mounted at /mnt/llwlselftest. Neither directory is under any LEFTOVER_GLOBS entry, so the path sweep cannot see it and only the unit source can'
+	'leak-loop|after-teardown|attach a loop device to a 1M image at /var/lib/selftest-loop.img. Loop devices belong to the shared kernel, so no path glob and no per-machine file listing can see one; only the loop source can'
+	'leak-mount|after-teardown|leave a tmpfs mounted at /mnt/selftest-mnt with the source name llwlselftest. The mountpoint is outside every LEFTOVER_GLOBS entry and, having no llwl in it, derives no llwl-named mount unit, so only the mount source can see it'
 	'widen-group|after-teardown|add an existing account to an existing group, which creates no file anywhere and shows up only as a changed member roster'
 )
 
@@ -148,6 +150,12 @@ selftest_cleanup() {
 	VM_ROOT rm -f /run/systemd/system/mnt-llwlselftest.mount >/dev/null 2>&1 || true
 	VM_ROOT systemctl daemon-reload >/dev/null 2>&1 || true
 	VM_ROOT rmdir /mnt/llwlselftest >/dev/null 2>&1 || true
+	# Detach only the device backed by our own image, found by backing file:
+	# loop devices are host-global, so another machine's must not be touched.
+	VM_ROOT bash -c 'losetup --associated /var/lib/selftest-loop.img --noheadings --output NAME | xargs --no-run-if-empty --max-args=1 losetup --detach' >/dev/null 2>&1 || true
+	VM_ROOT rm -f /var/lib/selftest-loop.img >/dev/null 2>&1 || true
+	VM_ROOT umount /mnt/selftest-mnt >/dev/null 2>&1 || true
+	VM_ROOT rmdir /mnt/selftest-mnt >/dev/null 2>&1 || true
 }
 
 fire_sabotage() {
@@ -200,6 +208,24 @@ fire_sabotage() {
 		VM_ROOT bash -c 'printf "[Unit]\nDescription=selftest marker\n\n[Mount]\nWhat=tmpfs\nWhere=/mnt/llwlselftest\nType=tmpfs\nOptions=size=1M\n" >/run/systemd/system/mnt-llwlselftest.mount'
 		VM_ROOT systemctl daemon-reload
 		VM_ROOT systemctl start mnt-llwlselftest.mount
+		;;
+	leak-loop)
+		# The image is named selftest-loop, not llwl-anything, on purpose
+		# (measured: /var/lib/llwl-* is a LEFTOVER_GLOBS entry, so an
+		# llwl-named image would be caught by the path sweep and prove the
+		# glob instead). The loop source lists every device, so the name
+		# does not matter to it.
+		VM_ROOT truncate --size=1M /var/lib/selftest-loop.img
+		VM_ROOT losetup --find /var/lib/selftest-loop.img
+		;;
+	leak-mount)
+		# Not under /srv/llwl*, and not named llwl in the mountpoint, on
+		# purpose (measured): a mount at /srv/llwl-selftest-mnt is caught by
+		# the path glob, and systemd derives srv-llwl\x2d...mount from it so
+		# the unit source catches it too. The lab name goes in the source
+		# column instead, which the mount source reads and no unit name uses.
+		VM_ROOT mkdir -p /mnt/selftest-mnt
+		VM_ROOT mount -t tmpfs llwlselftest /mnt/selftest-mnt
 		;;
 	widen-group)
 		# games, not sudo or docker. The mechanism being tested is "an account
@@ -270,6 +296,15 @@ SOURCES=(
 	# sees only the name and active-state columns: a unit whose description
 	# merely mentions llwl is not reported, and the state column is a fixed
 	# vocabulary that cannot contain it.
+	# Host-global: OrbStack machines share one kernel, so loop devices (like
+	# device-mapper mappings and LVM metadata) belong to the whole Mac, not to
+	# this machine, and survive "orb delete". This source therefore measures
+	# state the test machine does not own, which is why a leaked device can
+	# outlive every run.
+	'loop|fail|losetup --list --noheadings --output NAME,BACK-FILE 2>/dev/null | sed "s/^ *//" | tr -s " " | sort'
+	# Keyed on llwl anywhere in target, source or type; the mountpoint of a
+	# lab need not carry the name if the device or source does.
+	'mount|fail|findmnt --noheadings --raw --output TARGET,SOURCE,FSTYPE 2>/dev/null | grep llwl | sort'
 	'unit|fail|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | tr -s " " | cut -d" " -f1,3 | grep "llwl"; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
 )
 
@@ -401,7 +436,6 @@ LEFTOVER_GLOBS=(
 UNMEASURED=(
 	'ACLs, on any path'
 	'Docker containers, images, networks and volumes'
-	'NFS exports, and anything mounted'
 )
 
 step "what this run measures"
