@@ -14,6 +14,8 @@
 #   4. re-running setup.sh from the SOLVED state breaks it again
 #   5. teardown.sh leaves behind nothing this script knows how to look for
 #   6. the learner's sudo still works afterwards
+#   7. nothing has widened privilege -- no group membership, sudoers drop-in
+#      or setuid bit that was not there before the lab ran
 #
 # Assertion 5 is narrower than it sounds, and the narrowness is the point. The
 # verdict is a set difference over a pair of name databases plus a sweep of a
@@ -230,11 +232,19 @@ SOURCES=(
 	# on. Deliberately written without a dollar anywhere: a shell variable
 	# here would be expanded by the machine, not by this script, and the
 	# difference is invisible to a reader skimming the registry.
-	'sudoersd|note|sha256sum /etc/sudoers.d/* 2>/dev/null | cut -c1-12,66- | sed "s|/etc/sudoers.d/||" | sort -k2'
-	'setuid|note|find / -xdev -perm /6000 -type f -printf "%M %p\n" 2>/dev/null | sort'
-	'member|note|getent group | cut --delimiter=: --fields=1,4'
-	'unit|note|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | grep "^llwl" | tr -s " " | cut -d" " -f1,3; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
+	'sudoersd|fail|sha256sum /etc/sudoers.d/* 2>/dev/null | cut -c1-12,66- | sed "s|/etc/sudoers.d/||" | sort -k2'
+	'setuid|fail|find / -xdev -perm /6000 -type f -printf "%M %p\n" 2>/dev/null | sort'
+	'member|bespoke|getent group | cut --delimiter=: --fields=1,4'
+	'unit|fail|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | grep "^llwl" | tr -s " " | cut -d" " -f1,3; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
 )
+
+# Which sources answer a privilege question rather than a tidiness one. They
+# are asserted at step 7 under their own heading, because "the lab left a file
+# behind" and "the lab left somebody able to become root" deserve different
+# words on the way out, even though the measurement is the same set
+# difference.
+PRIVILEGE_SOURCES=' member sudoersd setuid '
+is_privilege_source() { [[ $PRIVILEGE_SOURCES == *" $1 "* ]]; }
 
 # source_fields <entry> -- splits one registry entry, setting SRC_NAME,
 # SRC_MODE and SRC_CMD. bash 3.2 cannot return three strings any other way.
@@ -293,6 +303,33 @@ snap() { printf '%s' "$SNAPDIR/$1.$2"; }
 # ordinary system group look like a leak. Do not "simplify" this back to comm.
 only_in_second() { grep --invert-match --line-regexp --fixed-strings --file="$1" -- "$2" || true; }
 in_both() { grep --line-regexp --fixed-strings --file="$1" -- "$2" || true; }
+
+# check_sources <yes|no> -- the generic assertion, over every non-bespoke
+# source on one side of the privilege split: after teardown a source may hold
+# nothing it did not hold before. group, passwd and member are exempt because
+# their answer is not that simple -- some of what the learner made is meant to
+# survive, and hand-written assertions encode which.
+check_sources() {
+	local want=$1 entry new
+	for entry in "${SOURCES[@]}"; do
+		source_fields "$entry"
+		if [[ $SRC_MODE == bespoke ]]; then continue; fi
+		if is_privilege_source "$SRC_NAME"; then
+			[[ $want == yes ]] || continue
+		else
+			[[ $want == no ]] || continue
+		fi
+		new=$SNAPDIR/derived.new-$SRC_NAME
+		only_in_second "$(snap pre "$SRC_NAME")" "$(snap final "$SRC_NAME")" >"$new"
+		[[ -s $new ]] || continue
+		if [[ $SRC_MODE == fail ]]; then
+			sed 's/^/  /' "$new"
+			fatal "the above was not there before the lab ran; the $SRC_NAME source saw it"
+		fi
+		info "source $SRC_NAME is REPORTED ONLY and saw this after teardown, absent before:"
+		sed 's/^/    /' "$new"
+	done
+}
 
 # ---------------------------------------------------------------------------
 # What "leaves nothing behind" is actually measured over.
@@ -506,22 +543,7 @@ if [[ -s $SNAPDIR/derived.kept ]]; then
 	info "left behind by design (learner-created groups; teardown does not delete them): $(tr '\n' ' ' <"$SNAPDIR/derived.kept")"
 fi
 
-# Every source that is not bespoke answers the same question: after teardown
-# it may hold nothing it did not hold before. group and passwd are exempt
-# because their answer is not that simple -- some of what the learner made is
-# meant to survive, and the assertions above encode which.
-for entry in "${SOURCES[@]}"; do
-	source_fields "$entry"
-	if [[ $SRC_MODE == bespoke ]]; then continue; fi
-	only_in_second "$(snap pre "$SRC_NAME")" "$(snap final "$SRC_NAME")" >"$SNAPDIR/derived.new-$SRC_NAME"
-	[[ -s $SNAPDIR/derived.new-$SRC_NAME ]] || continue
-	if [[ $SRC_MODE == fail ]]; then
-		sed 's/^/  /' "$SNAPDIR/derived.new-$SRC_NAME"
-		fatal "teardown left the above behind; the $SRC_NAME source saw it"
-	fi
-	info "source $SRC_NAME is REPORTED ONLY and saw this after teardown, absent before:"
-	sed 's/^/    /' "$SNAPDIR/derived.new-$SRC_NAME"
-done
+check_sources no
 
 # The same globs the banner printed, expanded inside the machine rather than
 # out here: ${LEFTOVER_GLOBS[*]} joins them into the command string, and the
@@ -537,6 +559,27 @@ fi
 
 step "6. the learner's sudo still works"
 VM sudo -n true || fatal "sudo is broken on the test machine after this lab ran"
+
+step "7. nothing widened privilege"
+# Assertion 6 proves sudo still works. It cannot prove sudo does not work for
+# MORE people than before, and the intuitive test for that is measurably
+# useless here: the harness account already has (ALL) NOPASSWD: ALL, so a diff
+# of sudo -l stays empty however far privilege has spread. Diff the mechanisms
+# instead -- which drop-ins exist and what they contain, which binaries carry
+# a setuid bit, and who is in which group.
+check_sources yes
+
+# member is bespoke for the same reason group is. Lab 2 leaves three groups
+# behind on purpose, so their roster lines are new by construction and a bare
+# set difference would fail every run. A new roster line is a finding only
+# when its group is not one the learner created.
+only_in_second "$(snap pre member)" "$(snap final member)" >"$SNAPDIR/derived.new-member"
+cut -d: -f1 <"$SNAPDIR/derived.new-member" >"$SNAPDIR/derived.new-member-groups"
+only_in_second "$SNAPDIR/derived.learner-groups" "$SNAPDIR/derived.new-member-groups" >"$SNAPDIR/derived.widened-groups"
+if [[ -s $SNAPDIR/derived.widened-groups ]]; then
+	sed 's/^/  /' "$SNAPDIR/derived.widened-groups"
+	fatal "the above groups changed membership and the learner did not create them"
+fi
 
 [[ $KEEP == --keep ]] || VM rm -rf /tmp/llwl
 
