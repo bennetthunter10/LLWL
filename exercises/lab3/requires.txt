@@ -1,0 +1,6 @@
+# The packages lab 3 needs on the machine. This is the harness's copy, which
+# tools/vmtest.sh installs before it runs the lab; the README asks the learner
+# to install the same three by hand. setup.sh itself installs nothing.
+lvm2
+parted
+lsof
