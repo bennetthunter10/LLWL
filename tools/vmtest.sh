@@ -169,23 +169,43 @@ sabotage() {
 # ---------------------------------------------------------------------------
 # The source registry.
 #
-# One entry per kind of state this harness can see, as "name|command". The
-# command runs inside the machine and prints one name per line; the pipeline
-# runs there rather than out here because the host's cut is BSD and has no
-# long flags.
+# One entry per kind of state this harness can see, as "name|mode|command".
+# The command runs inside the machine and prints one line per thing; the
+# pipeline runs there rather than out here because the host's cut is BSD and
+# has no long flags. Only the first two bars are delimiters, so a command may
+# contain as many pipes as it likes.
 #
 # This array is the only place a source is named. The banner prints it,
 # snapshot() walks it, and every assertion reads the files it produces -- so a
 # source the banner advertises is necessarily one the run actually took, and
 # teaching the harness to see a new kind of state is adding a line here.
+#
+# The mode is how much a source is trusted:
+#
+#   bespoke  the generic assertion does not apply. Some of what the learner
+#            makes is supposed to survive teardown, and which is which is
+#            hand-written further down.
+#   fail     a difference after teardown fails the run.
+#   note     a difference is measured and printed and nothing else.
+#
+# A source is born in note mode and earns "fail" by being watched failing: a
+# sabotage that defeats it, seen red, then caught once the assertion is real.
+# Promoting one without that is how this script grew assertions that have
+# never been observed doing anything.
 SOURCES=(
-	'group|getent group | cut --delimiter=: --fields=1'
-	'passwd|getent passwd | cut --delimiter=: --fields=1'
+	'group|bespoke|getent group | cut --delimiter=: --fields=1'
+	'passwd|bespoke|getent passwd | cut --delimiter=: --fields=1'
+	'unit|note|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | grep "^llwl" | tr -s " " | cut -d" " -f1,3; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
 )
 
-source_names() {
-	local entry
-	for entry in "${SOURCES[@]}"; do echo "${entry%%|*}"; done
+# source_fields <entry> -- splits one registry entry, setting SRC_NAME,
+# SRC_MODE and SRC_CMD. bash 3.2 cannot return three strings any other way.
+source_fields() {
+	local rest
+	SRC_NAME=${1%%|*}
+	rest=${1#*|}
+	SRC_MODE=${rest%%|*}
+	SRC_CMD=${rest#*|}
 }
 
 # Snapshots are files rather than variables for two reasons. macOS ships bash
@@ -210,11 +230,10 @@ trap cleanup EXIT
 
 # snapshot <moment> -- record every source as it stands right now.
 snapshot() {
-	local moment=$1 entry name cmd
+	local moment=$1 entry
 	for entry in "${SOURCES[@]}"; do
-		name=${entry%%|*}
-		cmd=${entry#*|}
-		VM bash -c "$cmd" >"$SNAPDIR/$moment.$name"
+		source_fields "$entry"
+		VM bash -c "$SRC_CMD" >"$SNAPDIR/$moment.$SRC_NAME"
 	done
 }
 
@@ -259,7 +278,6 @@ LEFTOVER_GLOBS=(
 # stops the PASS at the end meaning more than it has earned, and it is the
 # to-do list for making it mean more.
 UNMEASURED=(
-	'unit state: a lab-planted unit left running, failed or masked'
 	'group membership granted to accounts that already existed'
 	'what a sudoers drop-in grants: only the presence of /etc/sudoers.d/llwl-* is seen, never its contents'
 	'setuid and setgid bits, anywhere'
@@ -270,7 +288,15 @@ UNMEASURED=(
 
 step "what this run measures"
 echo "  these sources, compared before and after:"
-source_names | sed 's/^/      /'
+for entry in "${SOURCES[@]}"; do
+	source_fields "$entry"
+	case $SRC_MODE in
+	bespoke) printf '      %-8s enforced, with its own account of what may survive\n' "$SRC_NAME" ;;
+	fail) printf '      %-8s enforced\n' "$SRC_NAME" ;;
+	note) printf '      %-8s REPORTED ONLY, not yet a failure\n' "$SRC_NAME" ;;
+	*) fatal "source $SRC_NAME has unknown mode $SRC_MODE" ;;
+	esac
+done
 echo "  accounts whose name begins with llwl"
 echo "  paths that must not exist once teardown has run:"
 printf '      %s\n' "${LEFTOVER_GLOBS[@]}"
@@ -437,6 +463,23 @@ in_both "$SNAPDIR/derived.learner-groups" "$(snap final group)" >"$SNAPDIR/deriv
 if [[ -s $SNAPDIR/derived.kept ]]; then
 	info "left behind by design (learner-created groups; teardown does not delete them): $(tr '\n' ' ' <"$SNAPDIR/derived.kept")"
 fi
+
+# Every source that is not bespoke answers the same question: after teardown
+# it may hold nothing it did not hold before. group and passwd are exempt
+# because their answer is not that simple -- some of what the learner made is
+# meant to survive, and the assertions above encode which.
+for entry in "${SOURCES[@]}"; do
+	source_fields "$entry"
+	if [[ $SRC_MODE == bespoke ]]; then continue; fi
+	only_in_second "$(snap pre "$SRC_NAME")" "$(snap final "$SRC_NAME")" >"$SNAPDIR/derived.new-$SRC_NAME"
+	[[ -s $SNAPDIR/derived.new-$SRC_NAME ]] || continue
+	if [[ $SRC_MODE == fail ]]; then
+		sed 's/^/  /' "$SNAPDIR/derived.new-$SRC_NAME"
+		fatal "teardown left the above behind; the $SRC_NAME source saw it"
+	fi
+	info "source $SRC_NAME is REPORTED ONLY and saw this after teardown, absent before:"
+	sed 's/^/    /' "$SNAPDIR/derived.new-$SRC_NAME"
+done
 
 # The same globs the banner printed, expanded inside the machine rather than
 # out here: ${LEFTOVER_GLOBS[*]} joins them into the command string, and the
