@@ -532,8 +532,9 @@ and depending on what got truncated on the way you may not be able to log in and
 "The disk filled" is one of the most common serious outages there is, and the usual cause is one
 directory nobody had drawn a boundary around.
 
-Lab 3 draws the boundary. The projects get their own filesystem, with their own size, mounted
-where they already live — so that alpha filling up is alpha's problem and nobody else's. `df`,
+Lab 3 draws the boundary. It builds a small storage setup of its own, on a disk image, where each
+volume has its own filesystem and its own size — so that one of them filling up is that volume's
+problem and nobody else's. `df`,
 `du`, and the question "what happens when this fills" are the whole of what you need to carry
 forward.
 

@@ -56,6 +56,30 @@ prints that list, along with the kinds of state it cannot see, before it starts.
 before trusting a `PASS`: a lab that leaks something off the list still passes. Adding a source is
 how the list shrinks, and no source is trusted until it has been watched failing.
 
+### Host-global sources: `loop`, `lvm`, `mount`
+
+Three sources look at state that does not belong to the machine the lab ran in.
+
+- `loop` lists every loop device and its backing file (`losetup --list`).
+- `lvm` lists volume groups and logical volumes by name (`vgs`, `lvs`).
+- `mount` lists every mount whose target, source or type contains `llwl` (`findmnt`).
+
+All three are in `fail` mode: anything present after teardown that was not there before is a
+failure. `lvm` was promoted from `note` once lab 3 installed `lvm2` and `leak-lvm` could be watched
+reaching it.
+
+**This state is host-global and survives `orb delete`.** OrbStack machines share the host's kernel,
+so a loop device or a volume group made inside `llwl-test` belongs to the kernel, not to the
+machine. Deleting the machine does not detach it. Check with `orb -m llwl-test sudo vgs; sudo
+losetup --list` if a run was killed halfway.
+
+Two concurrent `vmtest.sh` runs would also collide: they share one kernel, so both would try to
+create a volume group called `llwlvg`. Run one at a time.
+
+The harness cannot reboot the machine under test, so **reboot survival is proven only by proxy**:
+the mount units are enabled and `systemd-analyze verify` is clean. That is evidence the units
+would be picked up at boot, not proof that they were.
+
 ### Testing the test: `LLWL_SELFTEST`
 
 An assertion nobody has watched fail is an assertion nobody has tested. A glob that matches

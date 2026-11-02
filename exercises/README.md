@@ -16,6 +16,11 @@ Every lab ships the same four scripts, so you only have to learn the workflow on
 
 Ground rules that hold for every lab:
 
+- **Every lab is self-contained.** A lab may not assume that anything from a previous lab survives:
+  not its accounts, its groups, its files or its services. A learner is allowed to run
+  `teardown.sh` on lab 2 before starting lab 3, and the later lab has to work either way. If two
+  labs share something, each one creates it only if it is absent and claims it in its own
+  manifest only if it made it.
 - Take a **Timeshift snapshot** before your first `setup.sh`. These labs use real system paths and
   real `sudo` on purpose — that's the whole point — and a snapshot means a mistake costs you a
   reboot instead of an evening.
@@ -89,7 +94,7 @@ Copy the shape of `lab1`. Conventions:
   lab that uses the output helpers gets this for free, and one that hand-rolls its own output
   breaks it without any error to tell you why.
 - A lab that needs packages beyond the stock Ubuntu image lists them in `requires.txt` next to
-  its scripts, one apt package per line, `#` comments allowed. The harness installs them before
+  its scripts, one apt package per line (the harness installs them before the baseline snapshot), `#` comments allowed. The harness installs them before
   taking its baseline, so a package's own users and files are never mistaken for the lab's. Put
   the same list in the lab README as something the learner installs by hand — `setup.sh` must not
   install packages itself, because the learner's machine is not disposable and a lab does not get

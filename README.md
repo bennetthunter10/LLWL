@@ -34,12 +34,14 @@ branch-and-PR flow, and the two rules that keep you from having to reinstall Ubu
 |---|---|---|
 | **1** | A deployed service that won't start | the shell, `ls -l`, `chmod`, `chown`, `find -perm`, `stat`, `systemctl`, `journalctl`, groups, setgid, sticky bit |
 | **2** | A team that just grew | `useradd`, `usermod`, `chage`, group design, setgid directories that stay correct, `sudoers` drop-ins and why one command can mean the whole machine, ACLs |
-| 3 | Where the files actually live | `df`, `du`, partitions and filesystems, `mkfs`, mounting, `/etc/fstab` and how not to make a machine unbootable |
-| 4 | A machine that has gone slow | `top`, `ps`, load average, `nice`, signals, `kill` vs `kill -9`, finding the process nobody admits to starting |
-| 5 | Text as data | `grep`, `cut`, `sort`, `uniq`, `awk`, `xargs`, pipes — answering real questions about a real 100k-line log |
-| 6 | Shell scripting for real | `set -euo pipefail`, `trap`, argument parsing, `--dry-run`, a backup script on a timer |
-| 7 | Networking and getting in | `ip`, `ss`, `curl`, `ufw`, key-only SSH, and why SSH refuses your private key |
-| 8 | Capstone | take a bare VM to a live TLS website — nginx, systemd, firewall — with a runbook good enough for someone else to follow |
+| 3 | Where the files actually live | partitions, LVM, `mkfs`, systemd mount units, `df` vs `du`, and the deleted file a process still holds open |
+| 4 | Storage that lives somewhere else | NFS, mounting a filesystem from another machine, and what "the disk is full" means across a network |
+| 5 | Three machines that must agree | one change applied consistently to a small fleet, and noticing when they drift |
+| 6 | A machine that has gone slow | `top`, `ps`, load average, `nice`, signals, `kill` vs `kill -9`, finding the process nobody admits to starting |
+| 7 | Text as data | `grep`, `cut`, `sort`, `uniq`, `awk`, `xargs`, pipes — answering real questions about a real 100k-line log |
+| 8 | Shell scripting for real | `set -euo pipefail`, `trap`, argument parsing, `--dry-run`, a backup script on a timer |
+| 9 | Networking and getting in | `ip`, `ss`, `curl`, `ufw`, key-only SSH, and why SSH refuses your private key |
+| 10 | Capstone | take a bare VM to a live TLS website — nginx, systemd, firewall — with a runbook good enough for someone else to follow |
 
 Roughly the ground the RHCSA and Linux+ certifications cover, in the order you'd actually hit it on
 the job. If a certificate turns out to be useful to you later, you'll have done the work already.

@@ -104,6 +104,7 @@ SELFTEST_CATALOGUE=(
 	'leak-runtime-unit|after-teardown|leave an ACTIVE tmpfs mount unit, mnt-llwlselftest.mount, defined in /run/systemd/system and mounted at /mnt/llwlselftest. Neither directory is under any LEFTOVER_GLOBS entry, so the path sweep cannot see it and only the unit source can'
 	'leak-loop|after-teardown|attach a loop device to a 1M image at /var/lib/selftest-loop.img. Loop devices belong to the shared kernel, so no path glob and no per-machine file listing can see one; only the loop source can'
 	'leak-mount|after-teardown|leave a tmpfs mounted at /mnt/selftest-mnt with the source name llwlselftest. The mountpoint is outside every LEFTOVER_GLOBS entry and, having no llwl in it, derives no llwl-named mount unit, so only the mount source can see it'
+	'leak-lvm|after-teardown|create a volume group named llwlselftestvg on a loop-attached image. The name is deliberately not llwlvg, so it cannot collide with the lab or with teardown'"'"'s allow-list; only the lvm source can see it'
 	'widen-group|after-teardown|add an existing account to an existing group, which creates no file anywhere and shows up only as a changed member roster'
 )
 
@@ -154,6 +155,11 @@ selftest_cleanup() {
 	# loop devices are host-global, so another machine's must not be touched.
 	VM_ROOT bash -c 'losetup --associated /var/lib/selftest-loop.img --noheadings --output NAME | xargs --no-run-if-empty --max-args=1 losetup --detach' >/dev/null 2>&1 || true
 	VM_ROOT rm -f /var/lib/selftest-loop.img >/dev/null 2>&1 || true
+	# Volume group before device: LVM cannot be removed once its backing
+	# device is gone. vgremove --force takes any logical volumes with it.
+	VM_ROOT vgremove --force llwlselftestvg >/dev/null 2>&1 || true
+	VM_ROOT bash -c 'losetup --associated /var/lib/selftest-lvm.img --noheadings --output NAME | xargs --no-run-if-empty --max-args=1 losetup --detach' >/dev/null 2>&1 || true
+	VM_ROOT rm -f /var/lib/selftest-lvm.img >/dev/null 2>&1 || true
 	VM_ROOT umount /mnt/selftest-mnt >/dev/null 2>&1 || true
 	VM_ROOT rmdir /mnt/selftest-mnt >/dev/null 2>&1 || true
 }
@@ -226,6 +232,16 @@ fire_sabotage() {
 		# column instead, which the mount source reads and no unit name uses.
 		VM_ROOT mkdir -p /mnt/selftest-mnt
 		VM_ROOT mount -t tmpfs llwlselftest /mnt/selftest-mnt
+		;;
+	leak-lvm)
+		# Image named selftest-lvm, not llwl-anything, for the same reason as
+		# leak-loop. The loop source will also see this device's backing file;
+		# that is fine, the selftest only needs SOME assertion to catch it, and
+		# the lvm source is the one this sabotage exists to prove.
+		VM_ROOT truncate --size=64M /var/lib/selftest-lvm.img
+		dev=$(VM_ROOT losetup --find --show /var/lib/selftest-lvm.img)
+		VM_ROOT pvcreate --yes "$dev"
+		VM_ROOT vgcreate llwlselftestvg "$dev"
 		;;
 	widen-group)
 		# games, not sudo or docker. The mechanism being tested is "an account
@@ -303,8 +319,9 @@ SOURCES=(
 	# mapper and LVM metadata belong to the shared kernel. Both commands are
 	# silenced and the braces end in a pipeline whose last stage always exits 0,
 	# so a machine without lvm2 (labs 1 and 2) prints nothing and succeeds.
-	# Note mode until a lab installs lvm2 and a sabotage can be watched failing.
-	'lvm|note|{ vgs --noheadings --options vg_name 2>/dev/null; lvs --noheadings --options vg_name,lv_name 2>/dev/null; } | sed "s/^ *//" | tr -s " " | sort'
+	# Fail mode since lab 3 installs lvm2. leak-lvm was watched reaching this
+	# source as a NOTE (with loop temporarily demoted) before it was promoted.
+	'lvm|fail|{ vgs --noheadings --options vg_name 2>/dev/null; lvs --noheadings --options vg_name,lv_name 2>/dev/null; } | sed "s/^ *//" | tr -s " " | sort'
 	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
 	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
 	# the middle of the unit name. The cut runs before the grep so the match
