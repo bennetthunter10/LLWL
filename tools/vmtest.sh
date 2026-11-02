@@ -521,6 +521,35 @@ removed=$(VM_ROOT bash -c '
 	for g in $(getent group | cut --delimiter=: --fields=1 | grep "^llwl" || true); do
 		if groupdel "$g" >/dev/null 2>&1; then echo "removed group $g"; else echo "COULD NOT REMOVE group $g"; fi
 	done
+	# Host-global storage. Unlike users and groups, loop devices, device-mapper
+	# mappings and LVM metadata live in the kernel the OrbStack machines
+	# share with the Mac, so "orb delete" does not destroy them and a leaked
+	# volume group haunts every later run on every machine. Everything here
+	# is allow-listed: one volume group name and the backing files this
+	# harness knows it creates (lab 3 and the loop sabotage), never a glob,
+	# never losetup -D, never a group it did not name. Skipped entirely where
+	# there is no LVM tooling, which is labs 1 and 2.
+	if command -v vgs >/dev/null 2>&1; then
+		vg=llwlvg
+		if vgs --noheadings "$vg" >/dev/null 2>&1; then
+			pvs=$(pvs --noheadings --options pv_name --select "vg_name=$vg" 2>/dev/null | tr -d " ")
+			for mp in $(findmnt --noheadings --raw --output TARGET,SOURCE | grep " /dev/mapper/$vg-" | cut -d" " -f1 || true); do
+				if umount "$mp" >/dev/null 2>&1; then echo "unmounted $mp"; else echo "COULD NOT UNMOUNT $mp"; fi
+			done
+			if vgremove --force --yes "$vg" >/dev/null 2>&1; then echo "removed volume group $vg"; else echo "COULD NOT REMOVE volume group $vg"; fi
+			for pv in $pvs; do
+				if pvremove --yes "$pv" >/dev/null 2>&1; then echo "removed physical volume $pv"; else echo "COULD NOT REMOVE physical volume $pv"; fi
+			done
+		fi
+		for img in /var/lib/llwl-storage.img /var/lib/selftest-loop.img; do
+			for dev in $(losetup --noheadings --output NAME --associated "$img" 2>/dev/null || true); do
+				if losetup --detach "$dev" >/dev/null 2>&1; then echo "detached loop device $dev ($img)"; else echo "COULD NOT DETACH loop device $dev ($img)"; fi
+			done
+			if [[ -e $img ]]; then
+				if rm --force "$img"; then echo "removed $img"; else echo "COULD NOT REMOVE $img"; fi
+			fi
+		done
+	fi
 ')
 if [[ -n $removed ]]; then
 	printf '%s\n' "$removed" | sed 's/^/  /'
