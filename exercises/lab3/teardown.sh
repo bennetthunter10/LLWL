@@ -107,23 +107,7 @@ backing_of() {
 	{ losetup --noheadings --output BACK-FILE -- "$1" 2>/dev/null || true; } | sed 's/^ *//; s/ *$//'
 }
 
-# Same test as setup.sh's vg_is_ours. A group is this lab's if it has physical
-# volumes and every one of them sits on a loop device backed by the lab's image.
 VG=${ALLOWED_VGS[0]}
-vg_is_ours() {
-	local pv dev ours found=no devs
-	devs=$(loop_device_for "$IMAGE" 2>/dev/null || true)
-	while read -r pv; do
-		[[ -n $pv ]] || continue
-		found=yes
-		ours=no
-		for dev in $devs; do
-			[[ $pv == "$dev" || $pv =~ ^"$dev"p[0-9]+$ ]] && ours=yes
-		done
-		[[ $ours == yes ]] || return 1
-	done < <(pvs --noheadings -o pv_name --select "vg_name=$VG" 2>/dev/null | tr -d ' ')
-	[[ $found == yes ]]
-}
 
 # Anything this script was asked to do and could not. The manifest is kept if
 # there is any, so a second run still knows what the lab owns.
@@ -131,6 +115,16 @@ failures=0
 fail_step() {
 	warn "$1"
 	failures=$((failures + 1))
+}
+
+# Anything it was asked to touch and declined to. Refusing and carrying on is
+# right, but the machine is then not in the state teardown promises, so each
+# refusal is remembered and named again in the closing line, which says so and
+# exits non-zero.
+refused=()
+refuse() {
+	warn "$1"
+	refused+=("${1#refusing to }")
 }
 
 # Only a unit that is actually enabled has anything to disable. A static unit
@@ -163,7 +157,7 @@ if [[ -f $MANIFEST ]]; then
 			if in_list "$value" "${ALLOWED_VGS[@]}"; then
 				info "manifest names volume group $value -- it is removed only if its physical volumes are on $IMAGE"
 			else
-				warn "refusing to remove volume group $value -- not on this lab's allow-list"
+				refuse "refusing to remove volume group $value -- not on this lab's allow-list"
 			fi
 			;;
 		loop)
@@ -171,14 +165,14 @@ if [[ -f $MANIFEST ]]; then
 			if [[ -n $back ]] && in_list "$back" "${ALLOWED_LOOP_BACKING[@]}"; then
 				info "manifest names loop device $value -- detached with the lab's others, by backing file"
 			else
-				warn "refusing to detach loop device $value -- its backing file (${back:-none found}) is not on this lab's allow-list"
+				refuse "refusing to detach loop device $value -- its backing file (${back:-none found}) is not on this lab's allow-list"
 			fi
 			;;
 		mount)
 			if in_list "$value" "${MOUNTPOINTS[@]}"; then
 				info "manifest names mountpoint $value -- unmounted only if it holds a volume of $VG"
 			else
-				warn "refusing to unmount $value -- not on this lab's allow-list"
+				refuse "refusing to unmount $value -- not on this lab's allow-list"
 			fi
 			;;
 		note) ;;
@@ -204,7 +198,7 @@ fi
 
 for u in "${units[@]}"; do
 	if ! in_list "$u" "${ALLOWED_UNITS[@]}"; then
-		warn "refusing to stop unit $u -- not on this lab's allow-list"
+		refuse "refusing to stop unit $u -- not on this lab's allow-list"
 		continue
 	fi
 	systemctl is-active --quiet "$u" 2>/dev/null && { info "stopping $u"; systemctl stop "$u"; }
@@ -226,7 +220,7 @@ for m in "${MOUNTPOINTS[@]}"; do
 	is_mountpoint "$m" || continue
 	src=$(fs_of "$m" || true)
 	if [[ $src != /dev/mapper/$VG-* ]]; then
-		warn "refusing to unmount $m -- what is mounted there (${src:-unknown}) is not a volume of $VG"
+		refuse "refusing to unmount $m -- what is mounted there (${src:-unknown}) is not a volume of $VG"
 		mount_units_safe=no
 		continue
 	fi
@@ -274,10 +268,15 @@ vg_state=0
 vg_exists "$VG" || vg_state=$?
 case $vg_state in
 0)
+	# vg_is_ours is three-valued too: 1 is "not ours", 2 is "could not look".
+	ours_state=0
+	vg_is_ours "$VG" "$IMAGE" || ours_state=$?
 	if ! in_list "$VG" "${ALLOWED_VGS[@]}"; then
-		warn "refusing to remove volume group $VG -- not on this lab's allow-list"
-	elif ! vg_is_ours; then
-		warn "refusing to remove volume group $VG -- its physical volumes are not all on $IMAGE, so it is not this lab's"
+		refuse "refusing to remove volume group $VG -- not on this lab's allow-list"
+	elif ((ours_state == 2)); then
+		fail_step "cannot tell whether volume group $VG is this lab's; run teardown.sh as root -- left in place"
+	elif ((ours_state != 0)); then
+		refuse "refusing to remove volume group $VG -- its physical volumes are not all on $IMAGE, so it is not this lab's"
 	else
 		pvs_to_remove=()
 		while read -r pv; do
@@ -308,7 +307,7 @@ for img in "${ALLOWED_LOOP_BACKING[@]}"; do
 		# Defence against the lookup itself being wrong: ask the device.
 		back=$(backing_of "$dev")
 		if ! in_list "$back" "${ALLOWED_LOOP_BACKING[@]}"; then
-			warn "refusing to detach $dev -- its backing file ($back) is not on this lab's allow-list"
+			refuse "refusing to detach $dev -- its backing file ($back) is not on this lab's allow-list"
 			continue
 		fi
 		info "detaching $dev"
@@ -324,7 +323,7 @@ done
 for ((i = ${#paths[@]} - 1; i >= 0; i--)); do
 	p=${paths[i]}
 	if ! is_allowed "$p"; then
-		warn "refusing to delete $p -- not on this lab's allow-list"
+		refuse "refusing to delete $p -- not on this lab's allow-list"
 		continue
 	fi
 	[[ -e $p || -L $p ]] || continue
@@ -349,7 +348,7 @@ systemctl daemon-reload
 
 for u in "${users[@]}"; do
 	if ! in_list "$u" "${ALLOWED_USERS[@]}"; then
-		warn "refusing to delete user $u -- not on this lab's allow-list"
+		refuse "refusing to delete user $u -- not on this lab's allow-list"
 		continue
 	fi
 	getent passwd "$u" >/dev/null || continue
@@ -368,6 +367,17 @@ if ((failures > 0)); then
 fi
 rm -f "$MANIFEST"
 [[ -d $LAB_STATE ]] && rmdir --ignore-fail-on-non-empty "$LAB_STATE"
+
+# Refusals do not keep the manifest -- everything the lab owned is gone -- but
+# they do mean this is not the clean machine the script promises, so it says
+# what was left and why, and does not claim to be done.
+if ((${#refused[@]} > 0)); then
+	warn ""
+	warn "Lab 3 removed everything it owns, but declined ${#refused[@]} request(s) and left what they named exactly as it was:"
+	for r in "${refused[@]}"; do warn "  - $r"; done
+	warn "Each is something this lab does not own. If one of them is yours to remove, do it by hand; this script will not."
+	exit 1
+fi
 
 cat <<'DONE'
 

@@ -378,6 +378,35 @@ loop_device_for() {
 	printf '%s\n' "$out"
 }
 
+# Is volume group VG this lab's? Whether a name may be acted on cannot be told
+# from the name: the question is whether the group lives on the lab's own disk
+# image. It does if it has physical volumes and EVERY one of them sits on a loop
+# device backed by IMAGE (the device itself or one of its partitions, loopNpM).
+# Any PV elsewhere, or a group with no PVs, is somebody else's -- or absent.
+#
+#     vg_is_ours VG IMAGE
+#
+# Three-valued, like vg_exists: 0 ours, 1 not ours (including absent), 2 could
+# not look (not root, no sudo ticket), which a caller deciding whether to act
+# must never read as "not ours" or as "ours". setup.sh refuses to build over a
+# group this says is not ours, and teardown.sh will not remove one.
+vg_is_ours() {
+	local vg=$1 image=$2 pv dev ours found=no devs
+	have_lvm || return 1
+	! _cannot_look_at_lvm || return 2
+	devs=$(loop_device_for "$image" 2>/dev/null || true)
+	while read -r pv; do
+		[[ -n $pv ]] || continue
+		found=yes
+		ours=no
+		for dev in $devs; do
+			[[ $pv == "$dev" || $pv =~ ^"$dev"p[0-9]+$ ]] && ours=yes
+		done
+		[[ $ours == yes ]] || return 1
+	done < <(_as_root pvs --noheadings -o pv_name --select "vg_name=$vg" 2>/dev/null | tr -d ' ')
+	[[ $found == yes ]] || return 1
+}
+
 is_mountpoint() { mountpoint -q -- "$1" 2>/dev/null || return 1; }
 
 # The device the filesystem holding PATH is mounted from. PATH need not be the

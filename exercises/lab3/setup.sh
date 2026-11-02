@@ -73,34 +73,19 @@ claimed() {
 }
 
 # Is a volume group called llwlvg this lab's? The manifest cannot say: the lab
-# never creates the group, the learner does. What can say is the world itself.
-# A group is this lab's if every one of its physical volumes sits on a loop
-# device backed by the lab's own image. Absent: first plant. On our image: the
+# never creates the group, the learner does. What can say is the world itself:
+# vg_is_ours (lib/common.sh, shared with teardown.sh, which applies the same
+# test before it removes the group). Absent: first plant. On our image: the
 # learner's stack from an earlier plant, to be left alone. Anywhere else:
 # somebody else's, and nothing here may build on it or let teardown near it.
 #
 # vg_exists is three-valued: 2 means "could not look", which is not the same as
 # "not there".
-vg_is_ours() {
-	local pv dev ours found=no devs
-	devs=$(loop_device_for "$IMAGE" 2>/dev/null || true)
-	while read -r pv; do
-		[[ -n $pv ]] || continue
-		found=yes
-		ours=no
-		for dev in $devs; do
-			[[ $pv == "$dev" || $pv =~ ^"$dev"p[0-9]+$ ]] && ours=yes
-		done
-		[[ $ours == yes ]] || return 1
-	done < <(pvs --noheadings -o pv_name --select "vg_name=$VG" 2>/dev/null | tr -d ' ')
-	[[ $found == yes ]]
-}
-
 vg_state=0
 vg_exists "$VG" || vg_state=$?
 case $vg_state in
 0)
-	vg_is_ours || die "a volume group named $VG already exists and its physical volumes are not on $IMAGE, so it is not this lab's. It will not build over a volume group it does not own. Rename it (sudo vgrename $VG somethingelse) and run setup.sh again."
+	vg_is_ours "$VG" "$IMAGE" || die "a volume group named $VG already exists and its physical volumes are not on $IMAGE, so it is not this lab's. It will not build over a volume group it does not own. Rename it (sudo vgrename $VG somethingelse) and run setup.sh again."
 	;;
 2) die "cannot ask LVM whether $VG exists; run setup.sh as root" ;;
 esac

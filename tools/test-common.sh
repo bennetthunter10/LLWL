@@ -21,6 +21,7 @@ D=/tmp/llwl-probe-dir
 # `orb delete` and show up on the Mac -- so everything here is named, found by
 # that name, and reaped on every exit path, including a run that died halfway.
 IMG=/tmp/llwl-probe.img
+IMG2=/tmp/llwl-probe-other.img
 MNT=/tmp/llwl-probe-mnt
 HOLDER=llwl-probe-holder
 TVG=llwlprobevg
@@ -30,7 +31,7 @@ STUBS=/tmp/llwl-probe-stubs
 ERRF=/tmp/llwl-probe-err
 SUDOERS=/etc/sudoers.d/llwl-probe-tmp
 storage_cleanup() {
-	local dev
+	local dev img
 	systemctl stop "$HOLDER.service" 2>/dev/null || true
 	systemctl reset-failed "$HOLDER.service" 2>/dev/null || true
 	umount -R "$MNT" 2>/dev/null || true
@@ -39,14 +40,15 @@ storage_cleanup() {
 		lvremove -qff "$TVG" >/dev/null 2>&1 || true
 		vgremove -qff "$TVG" >/dev/null 2>&1 || true
 	fi
-	if [[ -e $IMG ]]; then
+	for img in "$IMG" "$IMG2"; do
+		[[ -e $img ]] || continue
 		while read -r dev; do
 			[[ -n $dev ]] || continue
 			pvremove -qff -y "$dev" >/dev/null 2>&1 || true
 			losetup -d "$dev" 2>/dev/null || true
-		done < <(losetup --noheadings -O NAME -j "$IMG" 2>/dev/null)
-	fi
-	rm -f "$IMG"
+		done < <(losetup --noheadings -O NAME -j "$img" 2>/dev/null)
+	done
+	rm -f "$IMG" "$IMG2"
 	rm -rf "$MNT" "$SHADOW_PATH" "$STUBS"
 	rm -f "$SUDOERS" "$ERRF"
 	return 0
@@ -204,7 +206,7 @@ silent() {
 # Several checks below assert that a probe prints NOTHING. A probe that does not
 # exist prints nothing too, so pin that every one of them is a real function.
 section "storage probes exist"
-for probe in have_lvm vg_exists lv_exists vg_free_extents loop_device_for is_mountpoint \
+for probe in have_lvm vg_exists lv_exists vg_is_ours vg_free_extents loop_device_for is_mountpoint \
 	fs_of deleted_files_held_open fstab_lines_missing_nofail; do
 	if declare -F "$probe" >/dev/null; then pass "$probe is defined"; else fail "$probe is not defined"; fi
 done
@@ -420,6 +422,41 @@ else
 	skip "no lvm2 here -- the real-volume-group probe tests are skipped"
 fi
 
+# vg_is_ours is the gate that decides whether teardown may vgremove, so each
+# way a group can fail to be ours is pinned, and so is the partial case, where
+# a group is half on the lab's image and half somewhere else.
+section "vg_is_ours: absent, on our image, elsewhere, and half and half"
+if command -v vgs >/dev/null 2>&1 && command -v lvs >/dev/null 2>&1; then
+	truncate -s 64M "$IMG2"
+	LOOP2=$(losetup --find --show "$IMG2")
+	wipefs -a -q "$LOOP" "$LOOP2"
+	pvcreate -q "$LOOP" "$LOOP2" >/dev/null
+	no vg_is_ours "$TVG" "$IMG"
+	silent vg_is_ours "$TVG" "$IMG"
+	no shadowed vg_is_ours "$TVG" "$IMG"
+	vgcreate -q "$TVG" "$LOOP" >/dev/null
+	ok vg_is_ours "$TVG" "$IMG"
+	silent vg_is_ours "$TVG" "$IMG"
+	no vg_is_ours "$TVG" "$IMG2"
+	no vg_is_ours "$TVG" /nonexistent/llwl.img
+	no vg_is_ours nosuchvg "$IMG"
+	as_u_probe vg_is_ours "$TVG" "$IMG"
+	cannot_look "vg_is_ours as an unprivileged user with no sudo ticket"
+	vgremove -qf "$TVG" >/dev/null
+	vgcreate -q "$TVG" "$LOOP2" >/dev/null
+	no vg_is_ours "$TVG" "$IMG"
+	ok vg_is_ours "$TVG" "$IMG2"
+	vgextend -q "$TVG" "$LOOP" >/dev/null
+	no vg_is_ours "$TVG" "$IMG"
+	no vg_is_ours "$TVG" "$IMG2"
+	vgremove -qf "$TVG" >/dev/null
+	pvremove -qf "$LOOP" "$LOOP2" >/dev/null
+	losetup -d "$LOOP2"
+	rm -f "$IMG2"
+else
+	skip "no lvm2 here -- the vg_is_ours tests are skipped"
+fi
+
 # `no` accepts any non-zero status, but callers (and `set -e` scripts that
 # test `$?`) were promised 1 -- vgs says 5, mountpoint says 32.
 section "an absent subject answers exactly 1"
@@ -431,6 +468,7 @@ exits_1() {
 exits_1 vg_exists nosuchvg
 exits_1 lv_exists nosuchvg nosuchlv
 exits_1 shadowed vg_exists nosuchvg
+exits_1 vg_is_ours nosuchvg "$IMG"
 exits_1 is_mountpoint /etc
 exits_1 loop_device_for /nonexistent/llwl.img
 exits_1 fs_of /nonexistent/llwl
