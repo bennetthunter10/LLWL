@@ -100,6 +100,7 @@ SELFTEST_CATALOGUE=(
 	'leak-masked|after-teardown|mask a system unit. The symlink it leaves is not llwl-named, so no path glob reaches it and only the unit source can'
 	'leak-sudoers|after-teardown|drop a file into /etc/sudoers.d whose name does not begin with llwl-, invisible to the sudoers glob. It holds a comment and grants nothing: detection is by name and hash, so a harmless file proves the same thing as a dangerous one'
 	'leak-setuid|after-teardown|leave a setuid binary in /usr/local/bin, a directory no path glob covers'
+	'leak-mountunit|after-teardown|leave an inert file named srv-llwl\x2dstorage-alpha.mount in /etc/systemd/system, the canonical name of a mount unit for /srv/llwl-storage/alpha. It does not begin with llwl, so it is invisible to a glob or unit filter anchored at the start of the name'
 	'widen-group|after-teardown|add an existing account to an existing group, which creates no file anywhere and shows up only as a changed member roster'
 )
 
@@ -136,6 +137,9 @@ selftest_cleanup() {
 	VM_ROOT rm -f /etc/sudoers.d/zz-llwlselftest >/dev/null 2>&1 || true
 	VM_ROOT rm -f /usr/local/bin/llwlselftestghost >/dev/null 2>&1 || true
 	VM_ROOT gpasswd -d nobody games >/dev/null 2>&1 || true
+	# Single quotes keep the backslash literal; the machine's bash receives
+	# the path whole and rm -f is already idempotent.
+	VM_ROOT bash -c 'rm -f "/etc/systemd/system/srv-llwl\x2dstorage-alpha.mount"' >/dev/null 2>&1 || true
 }
 
 fire_sabotage() {
@@ -171,6 +175,12 @@ fire_sabotage() {
 	leak-setuid)
 		VM_ROOT cp /bin/true /usr/local/bin/llwlselftestghost
 		VM_ROOT chmod u+s /usr/local/bin/llwlselftestghost
+		;;
+	leak-mountunit)
+		# Inert on purpose: a comment, not a valid [Mount] section, and never
+		# started, so systemd has nothing to load or run. Only the file's
+		# name matters. The backslash is literal, as in a real escaped unit.
+		VM_ROOT bash -c 'printf "# llwl selftest marker, not a valid unit\n" >"/etc/systemd/system/srv-llwl\x2dstorage-alpha.mount"'
 		;;
 	widen-group)
 		# games, not sudo or docker. The mechanism being tested is "an account
@@ -235,7 +245,10 @@ SOURCES=(
 	'sudoersd|fail|sha256sum /etc/sudoers.d/* 2>/dev/null | cut -c1-12,66- | sed "s|/etc/sudoers.d/||" | sort -k2'
 	'setuid|fail|find / -xdev -perm /6000 -type f -printf "%M %p\n" 2>/dev/null | sort'
 	'member|bespoke|getent group | cut --delimiter=: --fields=1,4'
-	'unit|fail|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | grep "^llwl" | tr -s " " | cut -d" " -f1,3; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
+	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
+	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
+	# the middle of the unit name.
+	'unit|fail|{ systemctl list-units --all --no-legend --no-pager --plain | sed "s/^ *//" | grep "llwl" | tr -s " " | cut -d" " -f1,3; systemctl list-unit-files --no-legend --no-pager --plain --state=masked | sed "s/^ *//" | tr -s " " | cut -d" " -f1,2; } | sort'
 )
 
 # Which sources answer a privilege question rather than a tidiness one. They
@@ -345,12 +358,16 @@ LEFTOVER_GLOBS=(
 	'/var/log/llwl*'
 	'/var/lib/llwl-*'
 	'/home/llwl*'
-	'/etc/systemd/system/llwl-*'
+	# Wildcarded at BOTH ends on purpose. A mount unit's filename is derived
+	# from its mountpoint, so a lab that mounts /srv/llwl-storage/alpha owns
+	# srv-llwl\x2dstorage-alpha.mount: the lab's name lands in the middle,
+	# and a glob anchored at the start of the name would never see it.
+	'/etc/systemd/system/*llwl*'
 	# One level down catches .wants/ and .requires/ enablement symlinks in
 	# any target, and drop-ins under a unit's .d/ directory, without having
 	# to enumerate which target or which unit. A lab-owned name is still
 	# the thing being matched, so this cannot reach anything else.
-	'/etc/systemd/system/*/llwl-*'
+	'/etc/systemd/system/*/*llwl*'
 	'/etc/sudoers.d/llwl-*'
 )
 
