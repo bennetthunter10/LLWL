@@ -344,8 +344,9 @@ SOURCES=(
 	# /etc/exports and /etc/exports.d drop-ins and also anything exported with
 	# a bare exportfs call. Stderr is silenced and the pipeline ends in sort,
 	# so a machine without nfs-kernel-server (labs 1 to 3 until lab 4 lands)
-	# prints nothing and succeeds. Born in note mode.
-	'export|note|exportfs -s 2>/dev/null | sort'
+	# prints nothing and succeeds. Fail mode: leak-export was watched
+	# reaching this source as a NOTE before it was promoted.
+	'export|fail|exportfs -s 2>/dev/null | sort'
 	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
 	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
 	# the middle of the unit name. The cut runs before the grep so the match
@@ -585,6 +586,26 @@ removed=$(VM_ROOT bash -c '
 				if pvremove --yes "$pv" >/dev/null 2>&1; then echo "removed physical volume $pv"; else echo "COULD NOT REMOVE physical volume $pv"; fi
 			done
 		fi
+	fi
+	# NFS exports. Unlike loop devices these die with "orb delete", but they
+	# survive from one run to the next on the same machine, which is the case
+	# that matters: a leftover would land in the pre snapshot and be
+	# classified as baseline. Only drop-ins named llwl-*.exports are reaped,
+	# and only the entries each one defines are un-exported -- never
+	# exportfs -ua, which would drop exports the harness does not own. A
+	# no-op where exportfs is absent (labs 1 to 3 without the package).
+	if command -v exportfs >/dev/null 2>&1; then
+		for f in /etc/exports.d/llwl-*.exports; do
+			[[ -e $f ]] || continue
+			while read -r path clients; do
+				[[ -n $path && $path != "#"* ]] || continue
+				for client in $clients; do
+					client=${client%%(*}
+					if exportfs -u "$client:$path" >/dev/null 2>&1; then echo "un-exported $client:$path ($f)"; else echo "COULD NOT UN-EXPORT $client:$path ($f)"; fi
+				done
+			done <"$f"
+			if rm --force "$f"; then echo "removed $f"; else echo "COULD NOT REMOVE $f"; fi
+		done
 	fi
 	for img in /var/lib/llwl-storage.img /var/lib/selftest-loop.img; do
 		for dev in $(losetup --noheadings --output NAME --associated "$img" 2>/dev/null || true); do
