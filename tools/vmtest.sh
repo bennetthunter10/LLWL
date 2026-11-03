@@ -336,7 +336,15 @@ SOURCES=(
 	# here would be expanded by the machine, not by this script, and the
 	# difference is invisible to a reader skimming the registry.
 	'sudoersd|fail|sha256sum /etc/sudoers.d/* 2>/dev/null | cut -c1-12,66- | sed "s|/etc/sudoers.d/||" | sort -k2'
-	'setuid|fail|find / -xdev -perm /6000 -type f -printf "%M %p\n" 2>/dev/null | sort'
+	# Container image storage is pruned, not filtered afterwards: /var/lib/docker
+	# and /var/lib/containerd hold image layers, and an image can carry a setuid
+	# binary (nfs-common's mount.nfs) that outlives teardown, which reports
+	# images and never deletes them. Why that is safe to skip: measured, those
+	# directories are root-only (0710 and 0700), so no unprivileged user can
+	# reach a file inside them, and inside a container it is confined. What it
+	# costs: a setuid binary placed in an image layer is invisible to this
+	# source. Pruning also saves walking every layer file on each snapshot.
+	'setuid|fail|find / -xdev \( -path /var/lib/docker -o -path /var/lib/containerd \) -prune -o -perm /6000 -type f -printf "%M %p\n" 2>/dev/null | sort'
 	'member|bespoke|getent group | cut --delimiter=: --fields=1,4'
 	# Host-global: OrbStack machines share one kernel, so loop devices (like
 	# device-mapper mappings and LVM metadata) belong to the whole Mac, not to
