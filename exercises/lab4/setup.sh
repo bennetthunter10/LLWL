@@ -216,7 +216,7 @@ fi
 
 if [[ -L $BUILD ]]; then rm -f "$BUILD"; fi
 mkdir -p "$BUILD"
-chown --no-dereference root:root "$BUILD"
+chown --no-dereference "$OWNER:$OWNER_GROUP" "$BUILD"
 chmod 0755 "$BUILD"
 rm -f "$DOCKERFILE"
 cat -- "$REFERENCE" >"$DOCKERFILE"
