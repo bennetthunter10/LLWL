@@ -105,6 +105,7 @@ SELFTEST_CATALOGUE=(
 	'leak-loop|after-teardown|attach a loop device to a 1M image at /var/lib/selftest-loop.img. Loop devices belong to the shared kernel, so no path glob and no per-machine file listing can see one; only the loop source can'
 	'leak-mount|after-teardown|leave a tmpfs mounted at /mnt/selftest-mnt with the source name llwlselftest. The mountpoint is outside every LEFTOVER_GLOBS entry and, having no llwl in it, derives no llwl-named mount unit, so only the mount source can see it'
 	'leak-lvm|after-teardown|create a volume group named llwlselftestvg on a loop-attached image. The name is deliberately not llwlvg, so it cannot collide with the lab or with teardown'"'"'s allow-list; only the lvm source can see it'
+	'leak-export|after-teardown|export a directory to a documentation-range CIDR through a drop-in in /etc/exports.d named selftest-export.exports, not llwl-anything, so no LEFTOVER_GLOBS entry sees it and only the export source can'
 	'widen-group|after-teardown|add an existing account to an existing group, which creates no file anywhere and shows up only as a changed member roster'
 )
 
@@ -162,6 +163,11 @@ selftest_cleanup() {
 	VM_ROOT rm -f /var/lib/selftest-lvm.img >/dev/null 2>&1 || true
 	VM_ROOT umount /mnt/selftest-mnt >/dev/null 2>&1 || true
 	VM_ROOT rmdir /mnt/selftest-mnt >/dev/null 2>&1 || true
+	# Un-export this one entry, never exportfs -ua: that would drop every
+	# export on the machine, including ones this harness does not own.
+	VM_ROOT exportfs -u 192.0.2.0/24:/srv/selftest-export >/dev/null 2>&1 || true
+	VM_ROOT rm -f /etc/exports.d/selftest-export.exports >/dev/null 2>&1 || true
+	VM_ROOT rmdir /srv/selftest-export >/dev/null 2>&1 || true
 }
 
 fire_sabotage() {
@@ -243,6 +249,18 @@ fire_sabotage() {
 		VM_ROOT pvcreate --yes "$dev"
 		VM_ROOT vgcreate llwlselftestvg "$dev"
 		;;
+	leak-export)
+		# The drop-in is named selftest-export, not llwl-anything, on purpose:
+		# the lab's own drop-ins will be llwl-*.exports, and a name the glob
+		# knows would prove the glob instead of the export source. The CIDR is
+		# in 192.0.2.0/24 (TEST-NET-1, reserved for documentation) so no real
+		# host can match it, and /srv/selftest-export is outside /srv/llwl*.
+		# exportfs is called on the one entry rather than -r or -a, to leave
+		# every other export alone.
+		VM_ROOT mkdir -p /srv/selftest-export /etc/exports.d
+		VM_ROOT bash -c 'printf "/srv/selftest-export 192.0.2.0/24(ro,no_subtree_check)\n" >/etc/exports.d/selftest-export.exports'
+		VM_ROOT exportfs -o ro,no_subtree_check 192.0.2.0/24:/srv/selftest-export
+		;;
 	widen-group)
 		# games, not sudo or docker. The mechanism being tested is "an account
 		# joined a group that already existed", and it is identical whichever
@@ -322,6 +340,12 @@ SOURCES=(
 	# Fail mode since lab 3 installs lvm2. leak-lvm was watched reaching this
 	# source as a NOTE (with loop temporarily demoted) before it was promoted.
 	'lvm|fail|{ vgs --noheadings --options vg_name 2>/dev/null; lvs --noheadings --options vg_name,lv_name 2>/dev/null; } | sed "s/^ *//" | tr -s " " | sort'
+	# NFS exports as the kernel sees them (exportfs -s), which covers both
+	# /etc/exports and /etc/exports.d drop-ins and also anything exported with
+	# a bare exportfs call. Stderr is silenced and the pipeline ends in sort,
+	# so a machine without nfs-kernel-server (labs 1 to 3 until lab 4 lands)
+	# prints nothing and succeeds. Born in note mode.
+	'export|note|exportfs -s 2>/dev/null | sort'
 	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
 	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
 	# the middle of the unit name. The cut runs before the grep so the match
