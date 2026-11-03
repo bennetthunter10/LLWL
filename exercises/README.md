@@ -99,6 +99,19 @@ Copy the shape of `lab1`. Conventions:
   the same list in the lab README as something the learner installs by hand — `setup.sh` must not
   install packages itself, because the learner's machine is not disposable and a lab does not get
   to change what is on it.
+- Labs that use Docker (from lab 4) follow four more rules, for the same reason as every allow-list
+  here: `teardown.sh` runs as root and must only take apart what the lab made.
+  - Containers and networks are identified by **`label=llwl.lab=<n>` first** and by exact name
+    second, for objects that predate the label. **Never by prefix**: `llwl-*` would match somebody
+    else's `llwl-prod`.
+  - **There is no `image` manifest kind, ever.** `docker rmi ubuntu:24.04` would be the most
+    destructive line in the repository. Images a lab builds carry the label and are *reported* by
+    teardown, never removed; removing them is the learner's job.
+  - **No `docker ... prune`, in any form, with or without filters.** Prune deletes whatever has no
+    reason to be kept, which is the opposite of an allow-list.
+  - **`sudo docker`, always.** The learner is never added to the `docker` group: membership is
+    passwordless root (`docker run -v /:/host`), and labs do not teach privilege-escalation
+    shortcuts.
 - Labs are verified with `tools/vmtest.sh <lab>`, which runs the whole lifecycle in a disposable
   Ubuntu machine and asserts, in order: plant, then `check.sh` must fail; the reference solution
   makes it pass; re-planting the solved lab breaks it again; `teardown.sh` leaves behind nothing
