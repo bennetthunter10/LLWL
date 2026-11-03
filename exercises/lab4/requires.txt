@@ -1,0 +1,5 @@
+# The packages lab 4 needs on the machine. This is the harness's copy, which
+# tools/vmtest.sh installs before it runs the lab; the README asks the learner
+# to install the same two by hand. setup.sh itself installs nothing.
+docker.io
+nfs-kernel-server
