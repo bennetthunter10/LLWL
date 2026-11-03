@@ -151,6 +151,8 @@ parse_client() {
 }
 
 SUBNET='' SUB_NET=0 SUB_LEN=0
+SUBNET_WHY='' # why SUBNET is empty, in words
+SUBNET_ABSENT=no # yes only when docker answered and there is no such network
 
 # Where does the client in CL_* sit relative to the container subnet?
 #   world    everybody
@@ -290,12 +292,18 @@ else
 	fi
 fi
 
+# Run inside the image. The words on the front are sentinels: stderr is mixed
+# into what comes back, so the answer is the line that starts with one.
+NFS_PROBE="if p=\$(command -v mount.nfs); then echo \"LLWL-HAS \$p\"; else echo LLWL-MISSING; fi"
+
 # status | address on the lab network | every network it is on
 INSPECT_FORMAT="{{.State.Status}}|{{with index .NetworkSettings.Networks \"$NET\"}}{{.IPAddress}}{{end}}|{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}"
 
+SUBNET_WHY="docker did not answer, so the subnet of $NET is unknown"
 if [[ $DOCKER == ok ]]; then
 	probe "$T_DOCKER" docker network inspect "$NET" --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}'
 	if ((PROBE_RC == 0)); then
+		SUBNET_WHY="the network $NET has no IPv4 subnet this checker can read"
 		read -ra subnets <<<"$PROBE_OUT"
 		for s in "${subnets[@]}"; do
 			[[ $s != *:* ]] || continue
@@ -305,6 +313,11 @@ if [[ $DOCKER == ok ]]; then
 				break
 			fi
 		done
+	elif ((PROBE_RC == 1)) && [[ ${PROBE_OUT,,} == *"not found"* || ${PROBE_OUT,,} == *"no such"* ]]; then
+		SUBNET_ABSENT=yes
+		SUBNET_WHY="there is no network called $NET yet"
+	else
+		SUBNET_WHY="could not look at the network $NET: $(probe_trouble "docker network inspect" "$T_DOCKER")"
 	fi
 
 	for c in "${NODES[@]}"; do
@@ -385,7 +398,16 @@ if [[ -n $FILE_NOTE ]]; then
 	fail "$FILE_NOTE, so I cannot tell what it exports"
 	unsafe=1
 fi
-if ((unsafe == 0)); then
+if [[ -z $SUBNET ]]; then
+	# Nothing to compare against, so "wider than the container subnet" was
+	# only judged against Docker's biggest default range, /16. That is not
+	# the pass this section normally gives.
+	if [[ $SUBNET_ABSENT == yes ]]; then
+		note "$SUBNET_WHY, so exports could only be judged against a /16 floor: nothing broader than that, and nothing open to everyone, was found. Check again once the network exists."
+	else
+		fail "could not compare the exports with the container subnet: $SUBNET_WHY"
+	fi
+elif ((unsafe == 0)); then
 	pass "nothing is exported wider than the container subnet, and nothing uses no_root_squash"
 fi
 
@@ -420,11 +442,14 @@ if want 1; then
 			# Look inside the image: a throwaway container, labelled so that
 			# teardown can find it if this is interrupted, with no network.
 			tmp=llwl-check-$$
-			probe "$T_RUN" docker run --rm --pull never --network none --name "$tmp" --label llwl.lab=4 --entrypoint /bin/sh "$IMAGE" -c 'command -v mount.nfs || echo MISSING'
-			if ((PROBE_RC == 0)) && [[ $PROBE_OUT != MISSING ]]; then
-				pass "$IMAGE has the NFS client ($PROBE_OUT)"
-			elif ((PROBE_RC == 0)); then
-				fail "$IMAGE has no NFS client (no mount.nfs). A container is rebuilt, not repaired: add the package to the Dockerfile and docker build again."
+			probe "$T_RUN" docker run --rm --pull never --network none --name "$tmp" --label llwl.lab=4 --entrypoint /bin/sh "$IMAGE" -c "$NFS_PROBE"
+			# stderr is mixed into the answer, so look for the sentinel line
+			# and never compare the whole output.
+			verdict=$(grep -E '^LLWL-(HAS|MISSING)' <<<"$PROBE_OUT" | tail -n1 || true)
+			if ((PROBE_RC == 0)) && [[ $verdict == "LLWL-HAS "* ]]; then
+				pass "$IMAGE can mount NFS (${verdict#LLWL-HAS })"
+			elif ((PROBE_RC == 0)) && [[ $verdict == LLWL-MISSING ]]; then
+				fail "$IMAGE cannot mount NFS: the tool that does it is not in the image. A container is rebuilt, not repaired: change the Dockerfile and docker build again."
 			else
 				fail "could not look inside $IMAGE: $(probe_trouble "docker run" "$T_RUN")"
 				probe "$T_DOCKER" docker rm --force "$tmp"
@@ -480,7 +505,7 @@ if want 2; then
 				elif ((PROBE_RC == 124 || PROBE_RC == 2)); then
 					fail "$c did not answer when asked to ping $other: $(probe_trouble "docker exec $c ping" "$T_EXEC")"
 				elif [[ $PROBE_OUT == *"not found"* || $PROBE_OUT == *"executable file"* ]]; then
-					fail "$c has no ping command: the image is missing iputils-ping"
+					fail "$c has no ping command"
 				else
 					fail "$c cannot ping $other (${C_IP[$other]}): $(first_line "$PROBE_OUT")"
 				fi
@@ -512,7 +537,7 @@ if want 3; then
 				note "the containers are on $SUBNET (${IPS[*]})"
 			fi
 		elif [[ -z $SUBNET ]]; then
-			fail "the share is exported to ${live_words}, but there is no network $NET to compare that with. Create the network and run the containers, then look at its subnet."
+			fail "the share is exported to ${live_words}, but there is no subnet to compare that with: $SUBNET_WHY."
 		else
 			ok3=1
 			for c in "${NODES[@]}"; do
@@ -567,8 +592,17 @@ if want 4; then
 	if [[ $DOCKER != ok ]]; then
 		docker_unavailable "the mounts"
 	else
+		# The host's copy, read as root: the learner may not be able to read
+		# it, and an empty answer must not turn the comparison off silently.
 		want_seed=''
-		if [[ -r $SEED ]]; then want_seed=$(cat -- "$SEED"); fi
+		seed_ok=yes
+		probe "$T_EXEC" cat -- "$SEED"
+		if ((PROBE_RC == 0)); then
+			want_seed=$PROBE_OUT
+		else
+			seed_ok=no
+			fail "could not read the host's seed file $SEED, so what the containers read cannot be compared with it: $(probe_trouble "cat $SEED" "$T_EXEC")"
+		fi
 		for c in "${NODES[@]}"; do
 			if [[ ${C_STATUS[$c]:-} != running ]]; then
 				fail "cannot look at the mount in $c: it is not running"
@@ -606,7 +640,7 @@ if want 4; then
 				fail "$c did not answer reading $MOUNTPOINT/seed.txt within $T_EXEC seconds: the NFS server is not responding (a hard mount waits for it)"
 			elif ((PROBE_RC != 0)); then
 				fail "$c cannot read $MOUNTPOINT/seed.txt: $(probe_trouble "docker exec $c" "$T_EXEC")"
-			elif [[ -n $want_seed && $PROBE_OUT != "$want_seed" ]]; then
+			elif [[ $seed_ok == yes && $PROBE_OUT != "$want_seed" ]]; then
 				fail "$MOUNTPOINT/seed.txt in $c is not the file in $SHARE: it reads \"$(first_line "$PROBE_OUT")\""
 			else
 				pass "$c reads the seed file through the mount"
