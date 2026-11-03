@@ -106,6 +106,7 @@ SELFTEST_CATALOGUE=(
 	'leak-mount|after-teardown|leave a tmpfs mounted at /mnt/selftest-mnt with the source name llwlselftest. The mountpoint is outside every LEFTOVER_GLOBS entry and, having no llwl in it, derives no llwl-named mount unit, so only the mount source can see it'
 	'leak-lvm|after-teardown|create a volume group named llwlselftestvg on a loop-attached image. The name is deliberately not llwlvg, so it cannot collide with the lab or with teardown'"'"'s allow-list; only the lvm source can see it'
 	'leak-export|after-teardown|export a directory to a documentation-range CIDR through a drop-in in /etc/exports.d named selftest-export.exports, not llwl-anything, so no LEFTOVER_GLOBS entry sees it and only the export source can'
+	'leak-container|after-teardown|create a stopped container named selftest-container from alpine:3. The name is not llwl-anything, so step 0 would never reap it as a stale lab object and only the container source can see it'
 	'widen-group|after-teardown|add an existing account to an existing group, which creates no file anywhere and shows up only as a changed member roster'
 )
 
@@ -168,6 +169,11 @@ selftest_cleanup() {
 	VM_ROOT exportfs -u 192.0.2.0/24:/srv/selftest-export >/dev/null 2>&1 || true
 	VM_ROOT rm -f /etc/exports.d/selftest-export.exports >/dev/null 2>&1 || true
 	VM_ROOT rmdir /srv/selftest-export >/dev/null 2>&1 || true
+	# By name, never docker prune: prune deletes by absence of a reason to
+	# keep, the inverse of every allow-list here. Where docker is absent the
+	# call fails and is swallowed. The image is left alone; images are out
+	# of scope.
+	VM_ROOT docker rm --force selftest-container >/dev/null 2>&1 || true
 }
 
 fire_sabotage() {
@@ -261,6 +267,14 @@ fire_sabotage() {
 		VM_ROOT bash -c 'printf "/srv/selftest-export 192.0.2.0/24(ro,no_subtree_check)\n" >/etc/exports.d/selftest-export.exports'
 		VM_ROOT exportfs -o ro,no_subtree_check 192.0.2.0/24:/srv/selftest-export
 		;;
+	leak-container)
+		# Created, not run: a stopped container is still listed by
+		# docker ps --all, and needs no process. The name carries no llwl
+		# prefix so it measures the source, not step 0's reap. Needs docker
+		# on the machine (labs 1 to 3 do not install it; run this against a
+		# machine where it was installed by hand until lab 4 exists).
+		VM_ROOT docker create --name selftest-container alpine:3
+		;;
 	widen-group)
 		# games, not sudo or docker. The mechanism being tested is "an account
 		# joined a group that already existed", and it is identical whichever
@@ -347,6 +361,19 @@ SOURCES=(
 	# prints nothing and succeeds. Fail mode: leak-export was watched
 	# reaching this source as a NOTE before it was promoted.
 	'export|fail|exportfs -s 2>/dev/null | sort'
+	# Docker containers and user-defined networks. Docker objects are
+	# machine-local, not host-global: a second OrbStack machine was measured
+	# to see no bridge, no route to the container subnet, and no daemon,
+	# because network namespaces are per machine even though the kernel is
+	# shared. That makes this source unlike loop and lvm, which are global to
+	# the Mac and survive "orb delete"; here "orb delete" does clean up, but
+	# state still survives from one run to the next on the same machine.
+	# Docker ships three built-in networks, bridge, host and none, which
+	# always exist and are filtered or they would be noise in every snapshot.
+	# Images are deliberately not listed: they are out of scope. Without
+	# docker, or with no daemon, stderr is silenced and the pipeline ends in
+	# sort, so nothing is printed and the exit status is 0. Born in note mode.
+	'container|note|{ docker ps --all --format "ctr {{.Names}}"; docker network ls --format "net {{.Name}}" | grep -vx -e "net bridge" -e "net host" -e "net none"; } 2>/dev/null | sort'
 	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
 	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
 	# the middle of the unit name. The cut runs before the grep so the match
