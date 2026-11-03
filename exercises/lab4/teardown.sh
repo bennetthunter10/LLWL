@@ -80,12 +80,15 @@ is_allowed() {
 	[[ $(readlink -f -- "$parent") == "$parent" ]]
 }
 
-# Is anything mounted at P or below it?
+# Is anything mounted at P or below it? Three-valued: 0 yes, 1 no, 2 could not
+# look (findmnt failed or timed out -- a stale NFS mount can block it), which is
+# not "no". Under timeout, as every mount probe is.
 has_mount_at_or_below() {
-	local p=$1 t
+	local p=$1 t mounts
+	mounts=$(timeout 5 findmnt --raw --noheadings --output TARGET 2>/dev/null) || return 2
 	while read -r t; do
 		[[ $t == "$p" || $t == "$p"/* ]] && return 0
-	done < <(findmnt --raw --noheadings --output TARGET 2>/dev/null)
+	done <<<"$mounts"
 	return 1
 }
 
@@ -204,8 +207,11 @@ if [[ $docker_ok == yes ]]; then
 		for id in "${nids[@]}"; do
 			[[ -n $id ]] || continue
 			name=$(docker network inspect --format '{{.Name}}' -- "$id" 2>/dev/null || true)
-			# docker will not remove its own bridge/host/none, and none of them
-			# carries the label or is on the allow-list, but say it anyway.
+			# UNREACHABLE today: neither selection key (the label, the name
+			# llwl-net) can pick docker's own bridge/host/none, and docker would
+			# refuse to remove them anyway. Kept as defensive code so a future
+			# edit to the allow-list cannot select them. Do not read it as
+			# meaning those networks are selectable.
 			if in_list "$name" bridge host none; then
 				refuse "refusing to remove network $name -- it is one of docker's own"
 				continue
@@ -265,6 +271,13 @@ for ((i = ${#paths[@]} - 1; i >= 0; i--)); do
 		continue
 	fi
 	if [[ $p == "$EXPORTS_DIR" ]]; then
+		# If the un-export failed, or the drop-in is still there for any
+		# reason, that is already reported and the directory is not the
+		# problem: skip it rather than blame our own file as somebody else's.
+		if [[ $unexport_failed == yes || -e $EXPORT_FILE || -L $EXPORT_FILE ]]; then
+			warn "leaving $p in place -- the lab's own drop-in is still in it"
+			continue
+		fi
 		if [[ -L $p || ! -d $p ]]; then
 			refuse "refusing to remove $p -- it is not a plain directory"
 		elif rmdir -- "$p" 2>/dev/null; then
@@ -274,7 +287,12 @@ for ((i = ${#paths[@]} - 1; i >= 0; i--)); do
 		fi
 		continue
 	fi
-	if has_mount_at_or_below "$p"; then
+	mount_state=0
+	has_mount_at_or_below "$p" || mount_state=$?
+	if ((mount_state == 2)); then
+		fail_step "cannot tell whether anything is mounted at $p -- not deleting it"
+		continue
+	elif ((mount_state == 0)); then
 		fail_step "not deleting $p -- a filesystem is mounted at or below it"
 		continue
 	fi
@@ -288,12 +306,18 @@ done
 # ---------------------------------------------------------------------------
 
 if [[ $docker_ok == yes ]]; then
-	if images=$(docker images --filter "label=$LABEL" --format '{{.Repository}}:{{.Tag}}' 2>/dev/null); then
+	# The ID, not repo:tag: a dangling image prints as <none>:<none>, which is
+	# not a command anyone can paste.
+	# Measured: the default listing does not show untagged (dangling) images,
+	# so they are asked for separately and the two lists merged by ID.
+	if tagged=$(docker images --filter "label=$LABEL" --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>/dev/null) &&
+		untagged=$(docker images --filter dangling=true --filter "label=$LABEL" --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>/dev/null); then
+		images=$(printf '%s\n%s\n' "$tagged" "$untagged" | sed '/^$/d' | sort -u)
 		if [[ -n $images ]]; then
 			warn ""
 			warn "Left in place (this script never removes images). Images carrying $LABEL:"
-			while read -r img; do
-				warn "  - $img    remove it yourself with: sudo docker rmi $img"
+			while read -r img_id img_name; do
+				warn "  - $img_name    remove it yourself with: sudo docker rmi $img_id"
 			done <<<"$images"
 		fi
 	else
