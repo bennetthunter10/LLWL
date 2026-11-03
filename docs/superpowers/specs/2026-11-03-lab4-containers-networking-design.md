@@ -189,8 +189,8 @@ container networking available.
 
 ### Part 3 — the packaging defect
 
-He tries to mount the share. It fails, and the error is unhelpful — the image never installed the
-NFS client. The fix is in the Dockerfile, not in the running container, which is the lesson: a
+He tries to mount the share with `mount -t nfs -o vers=4`. It fails, and the error is unhelpful —
+the image never installed the NFS client. The fix is in the Dockerfile, not in the running container, which is the lesson: a
 container is not a machine you log into and repair, it is a thing you rebuild.
 
 Edit, rebuild, re-run. The ritual repeats, and it lands here naturally instead of as drill.
@@ -222,8 +222,9 @@ them on the server. Two sentences: ownership travels as a number, and the two ma
 about what that number means. **Not graded.** It is a forward pointer to lab 5, where a cluster
 whose nodes disagree about uid 1000 hands jobs to the wrong person.
 
-This is free: `ubuntu:24.04` already ships a user `ubuntu` at uid 1000, so the collision happens on
-its own with nothing planted.
+This is free: `ubuntu:24.04` already ships a user `ubuntu` at uid 1000, so on Luke's machine the
+collision happens on its own with nothing planted. On the harness it shows as a bare `501` instead
+— see the gate findings. The README must describe the effect without promising either string.
 
 ## What `check.sh` verifies
 
@@ -237,8 +238,8 @@ Deliberately modest, in keeping with a lab whose job is hands-on exposure:
    with its own message:** `0.0.0.0/0`, a bare `*`, any CIDR broader than the container subnet, and
    `no_root_squash`. Widening the export is the obvious way to make `access denied` go away, it
    works, and it is the one habit this lab must not teach.
-4. The mount is present in both containers, **its filesystem type is `nfs` or `nfs4`**, and the
-   seed file is readable through it. The type check is not pedantry: `docker run -v
+4. The mount is present in both containers, **its filesystem type is `nfs4`**, and the seed file
+   is readable through it. The type check is not pedantry: `docker run -v
    /srv/llwl-share:/mnt` would satisfy "the file is readable" without a single packet crossing the
    network, and it is exactly the shortcut a stuck learner finds.
 
@@ -291,19 +292,59 @@ Measured on a throwaway OrbStack machine before lab 3, and still current:
 | `ubuntu:24.04` ships `ubuntu` at uid 1000 | yes — the lab's uid collision is free |
 | `root_squash` refuses container root | yes, confirmed from the server side |
 
-## Not yet verified — gate before building
+## The gate, run
 
-1. **`docker build` inside an OrbStack machine.** Every probe so far used `docker run` and
-   `docker network create`. Building has never been tested, and Part 1 depends entirely on it.
-2. **Are Docker objects host-global, like loop devices and LVM?** Lab 3 discovered that OrbStack
-   machines share the host kernel, so loop devices, device-mapper and LVM are global to the Mac and
-   survive `orb delete`. The daemon runs *inside* the machine, so containers should be confined —
-   but that assumption is exactly the shape of the one that was wrong last time, and the harness
-   design depends on the answer.
-3. **Does `nfs-common` installed via the Dockerfile actually make the mount work?** The gate mounted
-   from a container with the client already present.
-4. **Does a container survive what the lab asks of it** — specifically, can a `docker restart` keep
-   the static IP and the network membership, or does Part 3's rebuild cycle need care?
+All four unknowns were measured on a throwaway `llwl-dockergate` machine, which was deleted
+afterwards. `llwl-test` was not touched.
+
+| Question | Result |
+|---|---|
+| Does `docker build` work inside an OrbStack machine? | **Yes** — including `apt-get` inside the build |
+| Are Docker objects host-global, like loop devices and LVM? | **No — they are confined to their machine** |
+| Does `nfs-common` installed via the Dockerfile make the mount work? | **Yes** — mounts, filesystem type `nfs4`, file readable |
+| Does a container survive a restart? | Network membership and IP survive; the mount does not |
+
+**Docker objects are per-machine.** A second OrbStack machine saw no bridge, no `172.18` route and
+had no daemon. Network namespaces are per-machine even though the kernel is shared, so the
+harness can treat containers, networks and volumes as ordinary machine-local state — unlike loop
+devices and LVM, which lab 3 discovered are global to the Mac and survive `orb delete`. That was
+the assumption most worth checking and it came out the safe way.
+
+**The whole lab flow was run end to end** and behaves as designed: with the wrong export planted,
+the mount is refused; after correcting the subnet and re-exporting, it succeeds, reports
+`nfs4`, and the seed file reads through it.
+
+### Three findings that change the design
+
+**1. The lab must use NFSv4 — `mount -t nfs -o vers=4`.** Not a preference. Under the default
+(v3) the refusal looks like this:
+
+    mount.nfs: rpc.statd is not running but is required for remote locking.
+    mount.nfs: Either use '-o nolock' to keep locks local, or start statd.
+    mount.nfs: access denied by server while mounting 172.18.0.1:/srv/llwl-share
+
+Two lines of unrelated noise *above* the real error, recommending a fix that has nothing to do with
+the problem. A beginner follows that advice, gets a different failure, and learns the wrong lesson.
+With `vers=4` there is no portmapper and no `rpc.statd`, and the output is exactly one line:
+
+    mount.nfs: access denied by server while mounting 172.18.0.1:/srv/llwl-share    (exit 32)
+
+**2. Docker's auto-assigned subnet was `172.18.0.0/16`** — a /16, not a /24, with gateway
+`172.18.0.1`. The planted wrong export of `10.99.0.0/24` is nowhere near Docker's pools and cannot
+collide. The README should expect a /16 when it talks him through reading the number.
+
+**3. uid 1000 does not exist on an OrbStack machine.** The default user is `bennetthunter` at
+**uid 501**, mirroring the macOS account. So Part 5 shows different things in different places:
+
+- On **Luke's real Ubuntu box** he is almost certainly uid 1000, and the container's passwd file
+  calls 1000 `ubuntu` — he sees a wrong *name*, which is the richer lesson.
+- On the **harness** the share is owned by uid 501, which no container account holds, so `ls -l`
+  shows a bare `501`.
+
+Both are teachable and the design already requires wording that survives either. Made explicit
+here because it is a trap for whoever writes the README: **never promise the string `ubuntu`, and
+`check.sh` must never assert a name** — only that the number on the server and the number seen in
+the container are the same, which is true in both environments.
 
 ## Deliverables asked of Luke
 
