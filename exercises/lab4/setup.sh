@@ -9,8 +9,8 @@
 #     sudo ./setup.sh
 #
 # Same two promises as the labs before it:
-#   1. It only ever CREATES new paths. It never modifies anything that was
-#      already on your system, and it never touches /etc/exports.
+#   1. It only ever CREATES new paths. It never modifies anything the lab
+#      did not create, and it never touches /etc/exports.
 #   2. Everything is recorded in /var/lib/llwl-labs/lab4.manifest and removed
 #      completely by ./teardown.sh
 #
@@ -93,14 +93,19 @@ REPLANT=no
 # lab did not write. A running nfs-server with nothing exported is fine: the
 # learner may have just installed it.
 if [[ -e /etc/exports || -L /etc/exports ]]; then
-	if [[ ! -r /etc/exports ]] || grep --quiet --extended-regexp --invert-match -- '^[[:space:]]*(#|$)' /etc/exports; then
-		die "/etc/exports already exports something, so this machine is an NFS server and this lab will not add to it. Lab 4 needs a machine that serves nothing yet."
+	if [[ ! -r /etc/exports ]]; then
+		die "/etc/exports exists but cannot be read (a dangling symlink?), so setup.sh cannot tell whether this machine is an NFS server. Fix or move it aside (sudo mv /etc/exports /etc/exports.orig) and run setup.sh again."
+	fi
+	if lines=$(grep --extended-regexp --invert-match -- '^[[:space:]]*(#|$)' /etc/exports); then
+		die "/etc/exports already exports something, so this machine is an NFS server and this lab will not add to it. Lab 4 needs a machine that serves nothing yet. The lines are: $(tr '\n' ';' <<<"$lines")"
 	fi
 fi
 if [[ -d $EXPORTS_DIR ]]; then
-	for f in "$EXPORTS_DIR"/* "$EXPORTS_DIR"/.[!.]*; do
+	# exportfs reads only *.exports; a README or a .dpkg-old here exports
+	# nothing, so it is not evidence of an NFS server.
+	for f in "$EXPORTS_DIR"/*.exports "$EXPORTS_DIR"/.[!.]*.exports; do
 		[[ -e $f || -L $f ]] || continue
-		claimed path "$f" || die "$f is an NFS export this lab did not create, so this machine is already an NFS server. Lab 4 will not add to it."
+		claimed path "$f" || die "$f is an NFS export this lab did not create, so this machine is already an NFS server. Lab 4 will not add to it. Move it aside (sudo mv $f $f.orig) and run setup.sh again."
 	done
 elif [[ -e $EXPORTS_DIR || -L $EXPORTS_DIR ]]; then
 	die "$EXPORTS_DIR exists and is not a directory. Move it aside and run setup.sh again."
@@ -119,17 +124,18 @@ done
 # learner's lab work is that an earlier plant happened: the README has them
 # create exactly these names. Without an earlier plant, whatever carries the
 # names is somebody else's, and teardown would remove it by name.
-if command -v docker >/dev/null 2>&1; then
+#
+# On a re-plant nothing below is read, so docker is not even asked: a stopped
+# daemon must not block putting the defects back.
+if [[ $REPLANT == no ]] && command -v docker >/dev/null 2>&1; then
 	if ! containers=$(docker ps --all --format '{{.Names}}' 2>/dev/null) || ! networks=$(docker network ls --format '{{.Name}}' 2>/dev/null); then
-		die "docker is installed but will not answer, so setup.sh cannot tell whether llwl-node* containers or the $NET network already exist. Start the docker service and run setup.sh again."
+		die "docker is installed but will not answer, so setup.sh cannot tell whether llwl-node* containers or the $NET network already exist. Run: sudo systemctl start docker   and then run setup.sh again."
 	fi
-	if [[ $REPLANT == no ]]; then
-		if grep --quiet --extended-regexp -- '^llwl-node' <<<"$containers"; then
-			die "a container named llwl-node* already exists and this lab did not plant it. Remove or rename it (sudo docker rename ...) and run setup.sh again."
-		fi
-		if grep --quiet --line-regexp --fixed-strings -- "$NET" <<<"$networks"; then
-			die "a docker network named $NET already exists and this lab did not plant it. Remove or rename it and run setup.sh again."
-		fi
+	if found=$(grep --extended-regexp -- '^llwl-node' <<<"$containers"); then
+		die "a container this lab did not plant already has an llwl-node name: $(tr '\n' ' ' <<<"$found")- remove it (sudo docker rm --force <name>) or rename it (sudo docker rename <name> <newname>) and run setup.sh again."
+	fi
+	if grep --quiet --line-regexp --fixed-strings -- "$NET" <<<"$networks"; then
+		die "a docker network named $NET already exists and this lab did not plant it. Remove it (sudo docker network rm $NET) and run setup.sh again."
 	fi
 fi
 
@@ -188,6 +194,18 @@ $SHARE $WRONG_SUBNET(rw,sync,no_subtree_check)
 EXPORTEOF
 chown root:root "$EXPORT_FILE"
 chmod 0644 "$EXPORT_FILE"
+
+# On a re-plant over a running server, the file above is wrong again but the
+# kernel's export table still holds whatever it held before -- the corrected
+# export, on a solved lab -- so the mount would keep working and the lab would
+# not actually be broken. `exportfs -r` makes the table match the file this lab
+# just wrote. That is not activation: the no-activation rule is about a FIRST
+# plant, on a machine where the package may not exist and nothing is being
+# served. This is re-syncing a table to a file the lab owns. A first plant
+# never gets here, and neither does a machine with no running server.
+if [[ $REPLANT == yes ]] && command -v exportfs >/dev/null 2>&1 && systemctl is-active --quiet nfs-server 2>/dev/null; then
+	exportfs -r || warn "exportfs -r failed; the kernel's export table may not match $EXPORT_FILE, and check.sh may not go red"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. The build directory. The tracked reference is copied here and the learner
