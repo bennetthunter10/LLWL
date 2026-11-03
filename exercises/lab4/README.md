@@ -48,7 +48,7 @@ sudo exportfs -s
 ```
 
 `exportfs -s` prints what the server is offering right now. It should list `/srv/llwl-share` and
-one subnet. Remember what that subnet is; you will need it in Part 4.
+one subnet. Note what it says; you will be comparing it against something in Part 4.
 
 `exportfs -r` is the line people skip, and it is worth a moment. **When you change a daemon's
 configuration, the daemon does not know until you tell it.** The server was already running when
@@ -183,7 +183,8 @@ A few words, named honestly and not taught from scratch:
   which is *why* a container can reach something running on it.
 - A **port** is a number that says which service on a machine you want, so one address can offer
   many things at once. NFS uses port 2049. In this lab a port is a concept: nothing of yours is
-  listening on one, and you will not be asked to look. Lab 5 changes that.
+  listening on one. `ss -tlnp` lists what is listening on this machine: the NFS server you just
+  started is on 2049, and nothing of your own is. Lab 5 changes that.
 
 Now try reaching things:
 
@@ -247,13 +248,17 @@ as Part 1:
 
 ```bash
 sudo docker rm -f llwl-node1 llwl-node2
+sudo docker run -d --name llwl-node1 --network llwl-net --label llwl.lab=4 \
+    --cap-add SYS_ADMIN --security-opt apparmor=unconfined llwl-node:lab4
+sudo docker run -d --name llwl-node2 --network llwl-net --label llwl.lab=4 \
+    --cap-add SYS_ADMIN --security-opt apparmor=unconfined llwl-node:lab4
 ```
 
 The network is still there, so you do not create it again. The directory you made inside the old
 container is gone with it, which is the point: that is what rebuilding feels like. Make the mount
 point and try the mount again. Now it fails differently.
 
-**Verify:** `./check.sh 1`. The other checks stay red until Part 4.
+**Verify:** `./check.sh 1`, from `exercises/lab4`. The other checks stay red until Part 4.
 
 ## Part 4 — access denied
 
@@ -338,13 +343,12 @@ Once `./check.sh` is all green:
 
    ```bash
    sudo ./teardown.sh && sudo ./setup.sh
-   ./solutions/luke.sh
+   sudo ./solutions/luke.sh
    ./check.sh                   # all green, from nothing, in one shot
    ```
 
-   Put `sudo` inside the script, on the commands that need it. `teardown.sh` never removes images,
-   so the one you built is still there; the script should still build it, because the Dockerfile
-   was reset.
+   `teardown.sh` never removes images, so the one you built is still there; the script should
+   still build it, because the Dockerfile was reset.
 
 2. **`../../notes/lab4-luke.md`** — in your own words:
 
@@ -385,5 +389,10 @@ sudo docker rmi llwl-node:lab4
 
 Every rebuild leaves the previous image behind with no name, and `teardown.sh` lists those by ID
 instead. `sudo docker rmi <id>` removes one, using the ID it printed.
+
+Nothing is exported any more, but the NFS server you started for this lab is still running on your
+machine, listening on 2049 and offering nothing. `teardown.sh` does not stop it, because it did not
+install it. If you want the machine fully back, run `sudo systemctl disable --now nfs-server`, and
+optionally `sudo apt remove --purge nfs-kernel-server docker.io`.
 
 Or leave the lab planted and break it on purpose — `sudo ./setup.sh` puts the defects back.

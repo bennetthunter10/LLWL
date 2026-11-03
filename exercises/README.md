@@ -102,7 +102,7 @@ Copy the shape of `lab1`. Conventions:
 - Labs that use Docker (from lab 4) follow four more rules, for the same reason as every allow-list
   here: `teardown.sh` runs as root and must only take apart what the lab made.
   - Containers and networks are identified by **`label=llwl.lab=<n>` first** and by exact name
-    second, for objects that predate the label. **Never by prefix**: `llwl-*` would match somebody
+    second, for objects that predate the label. **Never by prefix** in a lab's `teardown.sh`: `llwl-*` would match somebody
     else's `llwl-prod`.
   - **There is no `image` manifest kind, ever.** `docker rmi ubuntu:24.04` would be the most
     destructive line in the repository. Images a lab builds carry the label and are *reported* by

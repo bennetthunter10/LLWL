@@ -105,7 +105,7 @@ if [[ -d $EXPORTS_DIR ]]; then
 	# nothing, so it is not evidence of an NFS server.
 	for f in "$EXPORTS_DIR"/*.exports "$EXPORTS_DIR"/.[!.]*.exports; do
 		[[ -e $f || -L $f ]] || continue
-		claimed path "$f" || die "$f is an NFS export this lab did not create, so this machine is already an NFS server. Lab 4 will not add to it. Move it aside (sudo mv $f $f.orig) and run setup.sh again."
+		claimed path "$f" || die "$f is an NFS export this lab did not create, so this machine is already an NFS server. Lab 4 will not add to it. If setup.sh was interrupted part-way, run sudo ./teardown.sh. Otherwise move it aside (sudo mv $f $f.orig) and run setup.sh again."
 	done
 elif [[ -e $EXPORTS_DIR || -L $EXPORTS_DIR ]]; then
 	die "$EXPORTS_DIR exists and is not a directory. Move it aside and run setup.sh again."
@@ -115,7 +115,7 @@ fi
 # may replace it. Existing and unclaimed: not ours, stop.
 for p in "$SHARE" "$BUILD"; do
 	if [[ -e $p || -L $p ]] && ! claimed path "$p"; then
-		die "$p already exists and this lab did not create it. Move it aside (sudo mv $p $p.orig) and run setup.sh again."
+		die "$p already exists and this lab did not create it. If setup.sh was interrupted part-way, run sudo ./teardown.sh. Otherwise move it aside (sudo mv $p $p.orig) and run setup.sh again."
 	fi
 done
 
@@ -201,7 +201,10 @@ chmod 0644 "$EXPORT_FILE"
 # not actually be broken. `exportfs -r` makes the table match the file this lab
 # just wrote. That is not activation: the no-activation rule is about a FIRST
 # plant, on a machine where the package may not exist and nothing is being
-# served. This is re-syncing a table to a file the lab owns. A first plant
+# served. This is re-syncing a table to a file the lab owns. Note that
+# `exportfs -r` resynchronises the kernel table from ALL export config, not
+# only this lab's drop-in, so an ad-hoc export made between plants would be
+# dropped. A first plant
 # never gets here, and neither does a machine with no running server.
 if [[ $REPLANT == yes ]] && command -v exportfs >/dev/null 2>&1 && systemctl is-active --quiet nfs-server 2>/dev/null; then
 	exportfs -r || warn "exportfs -r failed; the kernel's export table may not match $EXPORT_FILE, and check.sh may not go red"

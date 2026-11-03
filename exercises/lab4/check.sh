@@ -375,6 +375,16 @@ check_rows() {
 			fail "$src exports $p to $CL_TEXT, which is wider than the container subnet ${SUBNET:-(not created yet)}. $WIDE_WHY"
 			unsafe=1
 			;;
+		outside)
+			# Safety owns DANGEROUS exposure. The one exception is the literal
+			# planted subnet 10.99.0.0/24: it is the lab's puzzle (defect two),
+			# it belongs to check 3, and check 3 still fails it. Without the
+			# exception Safety would hand Luke that defect at Part 1.
+			if [[ $CL_TEXT != 10.99.0.0/24 ]]; then
+				fail "$src exports $p to $CL_TEXT, so the share is reachable from a network that is not this lab's (the container subnet is ${SUBNET:-(not created yet)}). Permit exactly the subnet Docker gave $NET and nothing else."
+				unsafe=1
+			fi
+			;;
 		unknown)
 			fail "$src exports $p to $CL_TEXT, which is a name or a range this checker cannot place inside the container subnet. Use the subnet's address range or the containers' addresses, which docker network inspect $NET shows."
 			unsafe=1
@@ -642,6 +652,8 @@ if want 4; then
 				fail "$c cannot read $MOUNTPOINT/seed.txt: $(probe_trouble "docker exec $c" "$T_EXEC")"
 			elif [[ $seed_ok == yes && $PROBE_OUT != "$want_seed" ]]; then
 				fail "$MOUNTPOINT/seed.txt in $c is not the file in $SHARE: it reads \"$(first_line "$PROBE_OUT")\""
+			elif [[ $seed_ok != yes ]]; then
+				skip "$c: comparison with the seed file skipped, because the host's copy of it could not be read"
 			else
 				pass "$c reads the seed file through the mount"
 			fi

@@ -34,8 +34,8 @@ branch-and-PR flow, and the two rules that keep you from having to reinstall Ubu
 |---|---|---|
 | **1** | A deployed service that won't start | the shell, `ls -l`, `chmod`, `chown`, `find -perm`, `stat`, `systemctl`, `journalctl`, groups, setgid, sticky bit |
 | **2** | A team that just grew | `useradd`, `usermod`, `chage`, group design, setgid directories that stay correct, `sudoers` drop-ins and why one command can mean the whole machine, ACLs |
-| 3 | Where the files actually live | partitions, LVM, `mkfs`, systemd mount units, `df` vs `du`, and the deleted file a process still holds open |
-| 4 | Two machines that can reach each other | containers, IP addresses, subnets, ports, and mounting a filesystem across a network, plus telling "it reached the machine and was refused" from "it never reached the machine" |
+| **3** | Where the files actually live | partitions, LVM, `mkfs`, systemd mount units, `df` vs `du`, and the deleted file a process still holds open |
+| **4** | Two machines that can reach each other | containers, IP addresses, subnets, ports, and mounting a filesystem across a network, plus telling "it reached the machine and was refused" from "it never reached the machine" |
 | 5 | Three machines that must agree | one change applied consistently to a small fleet, and noticing when they drift |
 | 6 | A machine that has gone slow | `top`, `ps`, load average, `nice`, signals, `kill` vs `kill -9`, finding the process nobody admits to starting |
 | 7 | Text as data | `grep`, `cut`, `sort`, `uniq`, `awk`, `xargs`, pipes — answering real questions about a real 100k-line log |

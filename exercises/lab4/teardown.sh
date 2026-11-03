@@ -275,7 +275,7 @@ for ((i = ${#paths[@]} - 1; i >= 0; i--)); do
 		# reason, that is already reported and the directory is not the
 		# problem: skip it rather than blame our own file as somebody else's.
 		if [[ $unexport_failed == yes || -e $EXPORT_FILE || -L $EXPORT_FILE ]]; then
-			warn "leaving $p in place -- the lab's own drop-in is still in it"
+			fail_step "leaving $p in place -- the lab's own drop-in is still in it"
 			continue
 		fi
 		if [[ -L $p || ! -d $p ]]; then
