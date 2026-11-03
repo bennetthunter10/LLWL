@@ -372,8 +372,10 @@ SOURCES=(
 	# always exist and are filtered or they would be noise in every snapshot.
 	# Images are deliberately not listed: they are out of scope. Without
 	# docker, or with no daemon, stderr is silenced and the pipeline ends in
-	# sort, so nothing is printed and the exit status is 0. Born in note mode.
-	'container|note|{ docker ps --all --format "ctr {{.Names}}"; docker network ls --format "net {{.Name}}" | grep -vx -e "net bridge" -e "net host" -e "net none"; } 2>/dev/null | sort'
+	# sort, so nothing is printed and the exit status is 0. Fail mode:
+	# leak-container was watched reaching this source as a NOTE before it was
+	# promoted.
+	'container|fail|{ docker ps --all --format "ctr {{.Names}}"; docker network ls --format "net {{.Name}}" | grep -vx -e "net bridge" -e "net host" -e "net none"; } 2>/dev/null | sort'
 	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
 	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
 	# the middle of the unit name. The cut runs before the grep so the match
@@ -632,6 +634,22 @@ removed=$(VM_ROOT bash -c '
 				done
 			done <"$f"
 			if rm --force "$f"; then echo "removed $f"; else echo "COULD NOT REMOVE $f"; fi
+		done
+	fi
+	# Docker containers and networks. Machine-local, so "orb delete" destroys
+	# them, but they survive from one run to the next on the same machine,
+	# and a leftover would land in the pre snapshot as baseline. Only objects
+	# whose name begins with llwl are reaped, each by name. Never docker
+	# prune in any form (it deletes by absence of a reason to keep, the
+	# inverse of every allow-list here) and never docker rmi: images are out
+	# of scope. Containers go first, since a network with an endpoint cannot
+	# be removed. A no-op where docker is absent (labs 1 to 3 without it).
+	if command -v docker >/dev/null 2>&1; then
+		for c in $(docker ps --all --format "{{.Names}}" 2>/dev/null | grep "^llwl" || true); do
+			if docker rm --force "$c" >/dev/null 2>&1; then echo "removed container $c"; else echo "COULD NOT REMOVE container $c"; fi
+		done
+		for n in $(docker network ls --format "{{.Name}}" 2>/dev/null | grep "^llwl" || true); do
+			if docker network rm "$n" >/dev/null 2>&1; then echo "removed network $n"; else echo "COULD NOT REMOVE network $n"; fi
 		done
 	fi
 	for img in /var/lib/llwl-storage.img /var/lib/selftest-loop.img; do
