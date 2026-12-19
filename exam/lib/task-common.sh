@@ -1,0 +1,366 @@
+# shellcheck shell=bash
+#
+# Helpers for hands-on exam tasks. Source this file, don't execute it. A task's
+# setup.sh and teardown.sh source it and run as root:
+#
+#     source "$(dirname "$0")/../../lib/task-common.sh"
+#
+# Everything a task creates is written down in the session manifest, and
+# teardown reads that file back. The manifest is a file on disk, so it is
+# input, not authority (see exercises/README.md, "Adding a lab"): every line is
+# checked against an allow-list before anything is acted on, and anything that
+# fails is refused with a warning and left in place. A manifest that says
+# "user root" or "path /etc/passwd" gets a refusal, not a deletion.
+#
+# One manifest serves the whole run, and each line says who owns it:
+#
+#     <taskid> <kind> <value>
+#
+# Kinds are path, unit, user, group and note. EXAM_TASK_ID names the owner
+# (default "standalone"), and teardown only ever touches its own lines. Record
+# things in the order you create them: teardown walks the lines backwards, so a
+# unit recorded after its unit file is disabled before the file goes.
+#
+# Environment (tests move these into a temp directory):
+#   EXAM_STATE_DIR  where task state lives, default /var/lib/llwl-exam
+#   EXAM_MANIFEST   the manifest file, default $EXAM_STATE_DIR/standalone.manifest
+#   EXAM_TASK_ID    who owns the lines this shell writes and tears down
+#   EXAM_FINDMNT    the findmnt command to use, default findmnt
+#
+# Like the rest of exam/lib this runs on bash 3.2: no associative arrays, no
+# mapfile, no ${v,,}, no readlink -f.
+
+# exam-common.sh has usually loaded the output helpers already. Sourcing them
+# again would zero their pass/fail counters, so only do it when they are absent.
+if ! command -v warn >/dev/null 2>&1; then
+	# shellcheck source=../../exercises/lib/common.sh
+	source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../../exercises/lib/common.sh"
+fi
+
+EXAM_STATE_DIR=${EXAM_STATE_DIR:-/var/lib/llwl-exam}
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+# _task_clean_abs PATH -- print PATH without trailing slashes, or fail if it is
+# not absolute, is "/", has an empty, "." or ".." segment, or holds a control
+# character or a backslash.
+_task_clean_abs() {
+	local p=${1-} rest seg
+	[[ $p == /* ]] || return 1
+	case $p in *[[:cntrl:]]* | *\\*) return 1 ;; esac
+	while [[ $p == */ ]]; do p=${p%/}; done
+	[[ -n $p ]] || return 1
+	rest=${p#/}
+	while :; do
+		seg=${rest%%/*}
+		case $seg in '' | . | ..) return 1 ;; esac
+		[[ $rest == */* ]] || break
+		rest=${rest#*/}
+	done
+	printf '%s\n' "$p"
+}
+
+# task_state_dir_ok -- is EXAM_STATE_DIR something this runtime may create and
+# remove? (An absolute path that is not "/".)
+task_state_dir_ok() {
+	_task_clean_abs "$EXAM_STATE_DIR" >/dev/null
+}
+
+# task_path_allowed PATH -- 0 only for a path a task may create and delete:
+# absolute, no "..", "." or empty segment, not the state directory itself, and
+# either inside $EXAM_STATE_DIR or named llwl-exam-something. A trailing slash
+# is ignored.
+task_path_allowed() {
+	local p state
+	p=$(_task_clean_abs "${1-}") || return 1
+	if state=$(_task_clean_abs "$EXAM_STATE_DIR"); then
+		[[ $p != "$state" ]] || return 1
+		[[ $p == "$state"/* ]] && return 0
+	fi
+	[[ ${p##*/} == llwl-exam-* ]]
+}
+
+# task_parent_is_real PATH -- does the directory holding PATH resolve to itself,
+# so that deleting PATH cannot be steered through a symlinked parent? A parent
+# that resolves elsewhere is fine only if it still lands inside the state
+# directory. PATH must already have passed task_path_allowed.
+task_parent_is_real() {
+	local p parent phys state sphys
+	p=$(_task_clean_abs "$1") || return 1
+	parent=${p%/*}
+	[[ -n $parent ]] || parent=/
+	phys=$(cd -P -- "$parent" 2>/dev/null && pwd -P) || return 1
+	[[ $phys == "$parent" ]] && return 0
+	state=$(_task_clean_abs "$EXAM_STATE_DIR") || return 1
+	[[ $p == "$state"/* ]] || return 1
+	sphys=$(cd -P -- "$state" 2>/dev/null && pwd -P) || return 1
+	[[ $phys == "$sphys" || $phys == "$sphys"/* ]]
+}
+
+# task_mounted_at_or_below PATH -- 0 if a filesystem is mounted at PATH or
+# anywhere under it, 1 if none is, 2 if that cannot be found out (findmnt is
+# missing or fails). The caller must treat 2 as "do not delete". The whole mount
+# table is read and compared here: findmnt on a directory that is not itself a
+# mountpoint prints nothing even when something is mounted beneath it.
+task_mounted_at_or_below() {
+	local p=$1 cmd=${EXAM_FINDMNT:-findmnt} out t esc
+	command -v "$cmd" >/dev/null 2>&1 || return 2
+	out=$("$cmd" -rn -o TARGET 2>/dev/null) || return 2
+	# findmnt --raw writes a space in a mount point as \x20.
+	esc=${p// /\\x20}
+	while IFS= read -r t; do
+		if [[ $t == "$esc" || $t == "$esc"/* ]]; then return 0; fi
+	done <<<"$out"
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# The manifest
+# ---------------------------------------------------------------------------
+
+task_manifest_file() {
+	printf '%s\n' "${EXAM_MANIFEST:-$EXAM_STATE_DIR/standalone.manifest}"
+}
+
+# task_manifest_add KIND VALUE -- record one thing this task created, as a line
+# "<EXAM_TASK_ID> KIND VALUE". Fails (message on stderr, nothing written) for an
+# unknown kind, an empty value, a value with a line break in it, or a task id
+# that is not a plain word.
+task_manifest_add() {
+	local kind=${1-} value=${2-} id=${EXAM_TASK_ID:-standalone} m dir
+	case $kind in
+	path | unit | user | group | note) ;;
+	*)
+		warn "task_manifest_add: unknown kind '$kind' (use path, unit, user, group or note)"
+		return 1
+		;;
+	esac
+	case $id in
+	'' | *[![:alnum:]._-]*)
+		warn "task_manifest_add: task id '$id' must be letters, digits, dot, dash or underscore"
+		return 1
+		;;
+	esac
+	if [[ -z $value ]]; then
+		warn "task_manifest_add: empty value for $kind"
+		return 1
+	fi
+	case $value in
+	*$'\n'* | *$'\r'*)
+		warn "task_manifest_add: a $kind value cannot contain a line break"
+		return 1
+		;;
+	esac
+	m=$(task_manifest_file)
+	dir=${m%/*}
+	if [[ -L $m ]]; then
+		warn "task_manifest_add: $m is a symlink, not writing to it"
+		return 1
+	fi
+	[[ -d $dir ]] || mkdir -p -- "$dir"
+	(
+		umask 077
+		printf '%s %s %s\n' "$id" "$kind" "$value" >>"$m"
+	)
+}
+
+# task_state_cleanup -- remove the manifest if nothing is left in it, then the
+# state directory if that is now empty. rmdir, never rm -rf: a directory with
+# anything else in it stays.
+task_state_cleanup() {
+	local m state
+	m=$(task_manifest_file)
+	if [[ -f $m && ! -L $m ]] && task_path_allowed "$m" && ! grep -q '[^[:space:]]' "$m"; then
+		rm -f -- "$m"
+	fi
+	if state=$(_task_clean_abs "$EXAM_STATE_DIR") && [[ -d $state && ! -L $state ]]; then
+		rmdir -- "$state" 2>/dev/null || true
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# Teardown
+# ---------------------------------------------------------------------------
+
+# Names a task may create, as patterns on the whole name.
+_TASK_UNIT_RE='^llwl-exam-[A-Za-z0-9_.@-]+\.(service|socket|timer|mount|path)$'
+_TASK_ACCOUNT_RE='^llwl-exam-[a-z0-9_-]+$'
+
+# The verdict on one entry, set by the _task_drop_* helpers and read by the loop.
+_TASK_WHY=""
+
+# _task_drop_path VALUE -- 0 removed or already gone, 1 refused, 2 tried and failed.
+_task_drop_path() {
+	local p mounted=0
+	if ! task_path_allowed "$1"; then
+		_TASK_WHY="not under ${EXAM_STATE_DIR%/}/ and not named llwl-exam-*, or not a clean absolute path"
+		return 1
+	fi
+	p=$(_task_clean_abs "$1")
+	[[ -e $p || -L $p ]] || return 0
+	if ! task_parent_is_real "$p"; then
+		_TASK_WHY="its parent directory is reached through a symlink"
+		return 1
+	fi
+	# Never delete through a mount. A mount at or under the path would be walked
+	# by rm -rf and its contents deleted from the other filesystem.
+	task_mounted_at_or_below "$p" || mounted=$?
+	case $mounted in
+	0)
+		_TASK_WHY="a filesystem is mounted at or below it"
+		return 1
+		;;
+	2)
+		_TASK_WHY="cannot tell whether anything is mounted there (is findmnt installed?)"
+		return 1
+		;;
+	esac
+	info "removing $p"
+	rm -rf -- "$p" || true
+	if [[ -e $p || -L $p ]]; then
+		_TASK_WHY="it is still there after rm -rf"
+		return 2
+	fi
+}
+
+# _task_drop_unit VALUE -- 0 done, 1 refused, 2 failed. A unit that no longer
+# exists, or is already stopped, is not an error.
+_task_drop_unit() {
+	if ! [[ $1 =~ $_TASK_UNIT_RE ]]; then
+		_TASK_WHY="not a unit named llwl-exam-*.(service|socket|timer|mount|path)"
+		return 1
+	fi
+	info "disabling $1"
+	if ! systemctl disable --now -- "$1" >/dev/null 2>&1; then
+		if systemctl is-active --quiet -- "$1" 2>/dev/null; then
+			_TASK_WHY="it is still running after systemctl disable --now"
+			return 2
+		fi
+	fi
+}
+
+# _task_drop_user VALUE -- 0 done, 1 refused, 2 failed. The home directory goes
+# too, but only when it is somewhere a task's path is allowed to be, is not a
+# symlink and has nothing mounted in it; otherwise the account goes and the
+# directory stays.
+_task_drop_user() {
+	local home keep=1 mounted=0
+	if ! [[ $1 =~ $_TASK_ACCOUNT_RE ]]; then
+		_TASK_WHY="not an account named llwl-exam-*"
+		return 1
+	fi
+	getent passwd "$1" >/dev/null 2>&1 || return 0
+	home=$(getent passwd "$1" | cut -d: -f6)
+	if task_path_allowed "$home" && [[ ! -L $home ]]; then
+		task_mounted_at_or_below "$home" || mounted=$?
+		if ((mounted == 1)); then keep=0; fi
+	fi
+	info "deleting user $1"
+	if ((keep)); then
+		if [[ -n $home && $home != /nonexistent ]]; then
+			warn "keeping the home directory $home of $1 -- it does not look like a task directory"
+		fi
+		userdel -- "$1" >/dev/null 2>&1 || true
+	else
+		userdel --remove -- "$1" >/dev/null 2>&1 || true
+	fi
+	if getent passwd "$1" >/dev/null 2>&1; then
+		_TASK_WHY="the account is still there (does it have running processes?)"
+		return 2
+	fi
+}
+
+# _task_drop_group VALUE -- 0 done, 1 refused, 2 failed.
+_task_drop_group() {
+	if ! [[ $1 =~ $_TASK_ACCOUNT_RE ]]; then
+		_TASK_WHY="not a group named llwl-exam-*"
+		return 1
+	fi
+	getent group "$1" >/dev/null 2>&1 || return 0
+	info "deleting group $1"
+	groupdel -- "$1" >/dev/null 2>&1 || true
+	if getent group "$1" >/dev/null 2>&1; then
+		_TASK_WHY="the group is still there (is it some account's primary group?)"
+		return 2
+	fi
+}
+
+# task_teardown_standard -- undo this task's manifest lines, newest first. Only
+# lines owned by EXAM_TASK_ID are looked at; every other line is left exactly
+# as it is. Anything refused or that failed stays in the manifest, with a
+# warning, and the rest carries on. Returns 0 if everything this task owned was
+# dealt with, 1 if not. When no lines remain the manifest is removed, and then
+# the state directory if it is empty.
+task_teardown_standard() {
+	local id=${EXAM_TASK_ID:-standalone} m line rest kind value i n=0 rc units=0
+	local refused=0 failed=0
+	local lines=() gone=()
+	m=$(task_manifest_file)
+	if [[ -f $m && ! -L $m ]]; then
+		while IFS= read -r line || [[ -n $line ]]; do
+			lines[${#lines[@]}]=$line
+		done <"$m"
+	fi
+	n=${#lines[@]}
+	i=$n
+	while ((i > 0)); do
+		i=$((i - 1))
+		line=${lines[i]}
+		[[ -n ${line//[[:space:]]/} ]] || continue
+		if [[ $line != *' '*' '* ]]; then
+			warn "ignoring a manifest line with no owner, kind and value: $line"
+			continue
+		fi
+		[[ ${line%% *} == "$id" ]] || continue
+		rest=${line#* }
+		kind=${rest%% *}
+		value=${rest#* }
+		rc=0
+		_TASK_WHY=""
+		case $kind in
+		path) _task_drop_path "$value" || rc=$? ;;
+		unit)
+			_task_drop_unit "$value" || rc=$?
+			if ((rc == 0)); then units=1; fi
+			;;
+		user) _task_drop_user "$value" || rc=$? ;;
+		group) _task_drop_group "$value" || rc=$? ;;
+		note) ;;
+		*)
+			_TASK_WHY="unknown kind"
+			rc=1
+			;;
+		esac
+		case $rc in
+		0) gone[i]=1 ;;
+		1)
+			refused=$((refused + 1))
+			warn "refusing to remove $kind $value -- $_TASK_WHY"
+			;;
+		*)
+			failed=$((failed + 1))
+			warn "could not remove $kind $value -- $_TASK_WHY"
+			;;
+		esac
+	done
+	if ((units)); then
+		systemctl daemon-reload >/dev/null 2>&1 || warn "systemctl daemon-reload failed"
+	fi
+	# Rewrite the manifest without what was dealt with, keeping the rest in order.
+	if ((n > 0)) && [[ -f $m && ! -L $m ]]; then
+		: >"$m"
+		for ((i = 0; i < n; i++)); do
+			[[ -z ${gone[i]:-} ]] || continue
+			[[ -n ${lines[i]//[[:space:]]/} ]] || continue
+			printf '%s\n' "${lines[i]}" >>"$m"
+		done
+	fi
+	task_state_cleanup
+	if ((refused + failed > 0)); then
+		warn "$id: $refused refused and $failed failed; those lines are still in $m"
+		return 1
+	fi
+	return 0
+}

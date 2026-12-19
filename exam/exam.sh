@@ -34,7 +34,7 @@ task_run() {
 
 TASK_LIB=${EXAM_TASK_LIB:-$EXAM_DIR/lib/exam-task.sh}
 if [[ -f $TASK_LIB ]]; then
-	# shellcheck source=/dev/null
+	# shellcheck source=lib/exam-task.sh
 	source "$TASK_LIB"
 fi
 
@@ -626,6 +626,8 @@ main() {
 	export EXAM_BANK EXAM_RESULTS EXAM_MODE=$MODE EXAM_COUNT=$COUNT EXAM_TASK_CAP=$TASK_CAP \
 		EXAM_SEED=$SEED EXAM_TOPICS=$TOPICS EXAM_SCOPE=$SCOPE EXAM_DIFFICULTY=$DIFFICULTY \
 		EXAM_TYPES=$TYPES EXAM_MISSED=$MISSED
+	# Closed book: a task's check says nothing, so it cannot hint.
+	if [[ $MODE == closed ]]; then export EXAM_TASK_QUIET=1; fi
 
 	drawn=$(draw_questions) || rc=$?
 	if ((rc != 0)); then exit "$rc"; fi
