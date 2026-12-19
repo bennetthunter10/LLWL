@@ -464,6 +464,261 @@ test_pkg_installed_false_for_nonsense() {
 	assert_eq "pkg_installed: false for a package that cannot exist" 1 "$rc"
 }
 
+# ---------------------------------------------------------------------------
+# Results files and the report
+#
+# strict_run CMD ARGS... -- run a library function in a subshell with errexit,
+# nounset and pipefail really on, as the runner has them, and print "END" after
+# it. If the function lets a failing grep or awk abort it, END is missing.
+# mk_results DIR -- start a results file in DIR (mode "open", seed 1, so the
+# name is the same every time) and print its path; rows are added with
+# result_append.
+
+strict_run() {
+	(
+		set -euo pipefail
+		"$@"
+		printf 'END\n'
+	)
+}
+
+mk_results() { results_path "$1" open 1; }
+
+# report_line TSV PATTERN -- the report line that starts with PATTERN.
+report_line() { report_summary "$1" "$BANK" | grep -- "^$2" || true; }
+
+test_results_path_collision() {
+	local dir=$TMP/rp-collision day p1 p2 p3
+	day=$(date -u +%Y-%m-%d)
+	p1=$(results_path "$dir" open 1)
+	p2=$(results_path "$dir" open 1)
+	p3=$(results_path "$dir" open 1)
+	assert_eq "results_path: the same date, mode and seed gets -2 and -3, never the same file" \
+		"$dir/$day-open-1.tsv|$dir/$day-open-1-2.tsv|$dir/$day-open-1-3.tsv" "$p1|$p2|$p3"
+	assert_eq "results_path: every file exists and holds only the header row" \
+		"qid"$'\t'"type"$'\t'"scope"$'\t'"result"$'\t'"confidence"$'\t'"timestamp"$'\t'"answer|1|1|1" \
+		"$(head -1 "$p1")|$(wc -l <"$p1" | tr -d ' ')|$(wc -l <"$p2" | tr -d ' ')|$(wc -l <"$p3" | tr -d ' ')"
+	result_append "$p1" fx-mc-1 mc taught correct 3 a
+	p2=$(results_path "$dir" open 1)
+	assert_eq "results_path: an existing file is never overwritten (4th call -> -4, first file keeps its row)" \
+		"$dir/$day-open-1-4.tsv|2" "$p2|$(wc -l <"$p1" | tr -d ' ')"
+	assert_eq "results_path: a different seed or mode is a different name, no suffix" \
+		"$dir/$day-closed-9.tsv" "$(results_path "$dir" closed 9)"
+}
+
+test_results_path_creates_dir() {
+	local dir=$TMP/does/not/exist/yet p
+	p=$(strict_run results_path "$dir" live 5 | head -1)
+	assert_eq "results_path: creates a missing results directory (and its parents)" \
+		"yes|yes" "$([[ -d $dir ]] && echo yes || echo no)|$([[ -f $p ]] && echo yes || echo no)"
+}
+
+test_result_append_columns() {
+	local f=$TMP/cols.tsv row cols
+	: >"$f"
+	result_append "$f" fx-mc-1 mc taught correct 3 b
+	row=$(head -1 "$f")
+	cols=$(printf '%s\n' "$row" | awk -F'\t' '{ print NF }')
+	assert_eq "result_append: a row has exactly seven tab-separated columns" 7 "$cols"
+	assert_eq "result_append: columns 1-5 and 7 are what was passed" \
+		"fx-mc-1|mc|taught|correct|3|b" \
+		"$(printf '%s\n' "$row" | awk -F'\t' '{ print $1 "|" $2 "|" $3 "|" $4 "|" $5 "|" $7 }')"
+	assert_eq "result_append: column 6 is a UTC ISO 8601 timestamp" yes \
+		"$(printf '%s\n' "$row" | awk -F'\t' '$6 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ { print "yes"; exit } { print "no" }')"
+	result_append "$f" fx-t-1 task taught unanswered - -
+	result_append "$f" fx-w-1 written taught asked-discuss - -
+	assert_eq "result_append: appends, one row per call; - is accepted for confidence and answer" \
+		"3|fx-t-1|-|-" \
+		"$(wc -l <"$f" | tr -d ' ')|$(sed -n 2p "$f" | cut -f1)|$(sed -n 2p "$f" | cut -f5)|$(sed -n 2p "$f" | cut -f7)"
+}
+
+# One valid argument list, then the same with a single field made invalid. Each
+# must return 1, say something on stderr, and write nothing.
+test_result_append_rejects() {
+	local f=$TMP/reject.tsv rc err lines label field value idx
+	local tab=$'\t' nl=$'\n' args
+	: >"$f"
+	for label in \
+		"result|maybe" "result|CORRECT" "result|" "result|asked" \
+		"confidence|4" "confidence|0" "confidence|high" "confidence|" \
+		"answer|f" "answer|A" "answer|ab" "answer|" "answer|1" \
+		"qid|fx${tab}mc-1" "qid|fx${nl}mc-1" "qid|" \
+		"type|m${tab}c" "scope|ta${nl}ught"; do
+		field=${label%%|*}
+		value=${label#*|}
+		case $field in
+		qid) idx=0 ;;
+		type) idx=1 ;;
+		scope) idx=2 ;;
+		result) idx=3 ;;
+		confidence) idx=4 ;;
+		*) idx=5 ;;
+		esac
+		args=(fx-mc-1 mc taught correct 3 a)
+		args[idx]=$value
+		rc=0
+		err=$(result_append "$f" "${args[@]}" 2>&1 >/dev/null) || rc=$?
+		lines=$(wc -l <"$f" | tr -d ' ')
+		value=${value//$tab/<tab>}
+		value=${value//$nl/<newline>}
+		assert_eq "result_append: rejects $field '$value' (rc 1, message, nothing written)" \
+			"1|yes|0" "$rc|$([[ -n $err ]] && echo yes || echo no)|$lines"
+	done
+	rc=0
+	err=$(result_append "$f" fx-mc-1 mc taught 2>&1 >/dev/null) || rc=$?
+	assert_eq "result_append: too few arguments -> rc 1, nothing written" \
+		"1|0" "$rc|$(wc -l <"$f" | tr -d ' ')"
+	for label in correct wrong unanswered skipped asked-pass asked-discuss; do
+		result_append "$f" fx-mc-1 mc taught "$label" - -
+	done
+	for label in 1 2 3 -; do
+		result_append "$f" fx-mc-1 mc taught correct "$label" -
+	done
+	for label in a b c d e; do
+		result_append "$f" fx-mc-1 mc taught correct 2 "$label"
+	done
+	assert_eq "result_append: all six results, all four confidences and letters a-e are accepted" \
+		15 "$(wc -l <"$f" | tr -d ' ')"
+}
+
+# Two runs and some junk in one directory.
+mk_history() {
+	local dir=$1 a b
+	mkdir -p "$dir"
+	a=$(results_path "$dir" open 1)
+	result_append "$a" fx-mc-1 mc taught wrong 3 b
+	result_append "$a" fx-mc-2 mc new wrong 2 c
+	result_append "$a" fx-mc-3 mc taught correct 3 a
+	result_append "$a" fx-t-1 task taught unanswered - -
+	result_append "$a" fx-w-1 written taught asked-discuss - -
+	result_append "$a" ghost-7 mc taught wrong 3 d
+	b=$(results_path "$dir" closed 2)
+	result_append "$b" fx-mc-1 mc taught wrong 1 c
+	result_append "$b" fx-mc-2 mc new correct 3 a
+	result_append "$b" fx-mc-4 mc new skipped - -
+	result_append "$b" fx-mc-5 mc taught wrong 2 a
+	result_append "$b" fx-mc-5 mc taught wrong 2 b
+	printf 'this is not a results file\nqid fx-mc-9 wrong\n' >"$dir/junk.tsv"
+	printf 'fx-mc-8\tmc\ttaught\twrong\t3\n' >"$dir/short.tsv"
+	printf 'fx-mc-7\tmc\ttaught\twrong\t3\t2026-01-01T00:00:00Z\ta\n' >"$dir/notes.md"
+}
+
+test_seen_and_missed() {
+	local dir=$TMP/history tab=$'\t'
+	mk_history "$dir"
+	assert_eq "seen_ids: every question in any results file, once each, no header, no junk" \
+		"fx-mc-1 fx-mc-2 fx-mc-3 fx-mc-4 fx-mc-5 fx-t-1 fx-w-1 ghost-7" \
+		"$(strict_run seen_ids "$dir" | grep -v '^END$' | tr '\n' ' ' | sed 's/ $//')"
+	assert_eq "missed_ids: sorted by count descending, then id ascending (exact order)" \
+		"fx-mc-1${tab}2"$'\n'"fx-mc-5${tab}2"$'\n'"fx-mc-2${tab}1"$'\n'"ghost-7${tab}1" "$(missed_ids "$dir")"
+	assert_eq "missed_ids: unanswered, skipped and correct rows are not misses" \
+		"" "$(missed_ids "$dir" | grep -E '^(fx-mc-3|fx-mc-4|fx-t-1|fx-w-1)' || true)"
+	assert_eq "missed_ids: junk files, short rows and non-.tsv files add nothing" \
+		"" "$(missed_ids "$dir" | grep -E '^(fx-mc-[789])' || true)"
+}
+
+test_history_empty_or_missing() {
+	local empty=$TMP/hist-empty out
+	mkdir -p "$empty"
+	printf 'qid\ttype\tscope\tresult\tconfidence\ttimestamp\tanswer\n' >"$empty/header-only.tsv"
+	for out in "$TMP/hist-none" "$empty"; do
+		assert_eq "seen_ids: ${out##*/} gives no output and status 0 under errexit and pipefail" \
+			"END" "$(strict_run seen_ids "$out")"
+		assert_eq "missed_ids: ${out##*/} gives no output and status 0 under errexit and pipefail" \
+			"END" "$(strict_run missed_ids "$out")"
+	done
+	assert_eq "seen_ids and missed_ids do not create the directory they were asked about" \
+		no "$([[ -d $TMP/hist-none ]] && echo yes || echo no)"
+}
+
+test_missed_ignores_unknown_ids_in_report() {
+	local f other
+	f=$(mk_results "$TMP/rep-unknown")
+	result_append "$f" fx-mc-1 mc taught correct 3 a
+	result_append "$f" fx-mc-3 mc taught wrong 3 b
+	other=$(report_summary "$f" "$BANK")
+	result_append "$f" ghost-1 mc taught wrong 3 a
+	result_append "$f" ghost-2 mc new wrong 3 a
+	result_append "$f" ghost-3 written taught asked-discuss - -
+	assert_eq "report: question ids that are not in the bank change nothing at all" \
+		"$other" "$(report_summary "$f" "$BANK")"
+	assert_eq "report: and the ghost ids appear nowhere in the text" \
+		0 "$(report_summary "$f" "$BANK" | grep -c ghost || true)"
+	assert_eq "report: a history of only unknown ids still reports, with no questions" \
+		"taught: no questions|new: no questions" \
+		"$(printf 'qid\ttype\tscope\tresult\tconfidence\ttimestamp\tanswer\n' >"$TMP/only-ghost.tsv"; result_append "$TMP/only-ghost.tsv" ghost-1 mc taught wrong 3 a; report_summary "$TMP/only-ghost.tsv" "$BANK" | grep -E '^(taught|new):' | tr '\n' '|' | sed 's/|$//')"
+}
+
+test_report_two_scores_independent() {
+	local f before
+	f=$(mk_results "$TMP/rep-two")
+	result_append "$f" fx-mc-1 mc taught correct 3 a
+	result_append "$f" fx-mc-3 mc taught correct 2 a
+	result_append "$f" fx-mc-5 mc taught correct 3 a
+	result_append "$f" fx-t-1 task taught wrong - -
+	result_append "$f" fx-mc-2 mc new correct 3 a
+	before=$(report_line "$f" taught)
+	assert_eq "report: taught score counts mc and task rows (3 of 4 right) as N/M and a percentage" \
+		"taught: 3/4 (75%)" "$before"
+	assert_eq "report: new score is its own line" "new: 1/1 (100%)" "$(report_line "$f" new)"
+	result_append "$f" fx-mc-4 mc new wrong 3 b
+	result_append "$f" fx-t-2 task new unanswered - -
+	assert_eq "report: a new-scope miss leaves the taught line exactly as it was" \
+		"$before" "$(report_line "$f" taught)"
+	assert_eq "report: and lowers only the new line (1 of 3)" "new: 1/3 (33%)" "$(report_line "$f" new)"
+	assert_eq "report: skipped rows are left out of both totals" \
+		"$before|new: 1/3 (33%)" \
+		"$(result_append "$f" fx-mc-6 mc new skipped - -; result_append "$f" fx-mc-1 mc taught skipped - -; report_line "$f" taught)|$(report_line "$f" new)"
+	assert_eq "report: by topic and by difficulty list N/M per group" \
+		"alpha: 3/4|beta: 1/3" \
+		"$(report_summary "$f" "$BANK" | sed -n '/^by topic:/,/^$/p' | grep -E '^(alpha|beta):' | tr '\n' '|' | sed 's/|$//')"
+	assert_eq "report: difficulty groups are numbered and sorted" \
+		"1: 1/2|2: 2/3|3: 1/2" \
+		"$(report_summary "$f" "$BANK" | sed -n '/^by difficulty:/,/^$/p' | grep -E '^[0-9]:' | tr '\n' '|' | sed 's/|$//')"
+}
+
+test_report_calibration() {
+	local f
+	f=$(mk_results "$TMP/rep-cal")
+	result_append "$f" fx-mc-1 mc taught wrong 3 b
+	result_append "$f" fx-mc-2 mc new wrong 3 b
+	result_append "$f" fx-mc-3 mc taught wrong 2 b
+	result_append "$f" fx-mc-4 mc new correct 1 a
+	result_append "$f" fx-mc-5 mc taught correct 1 a
+	result_append "$f" fx-mc-6 mc new correct 3 a
+	result_append "$f" fx-mc-1 mc taught correct 3 a
+	result_append "$f" fx-mc-2 mc new correct 2 a
+	result_append "$f" fx-t-1 task taught correct - -
+	result_append "$f" ghost-1 mc taught wrong 3 a
+	assert_eq "report: calibration has exactly the three counts (conf 3 wrong, conf 1 right, conf 3 right)" \
+		"confidently wrong: 2|lucky guesses: 2|solid: 2" \
+		"$(report_summary "$f" "$BANK" | sed -n '/^calibration:/,$p' | sed 1d | grep -v '^$' | tr '\n' '|' | sed 's/|$//')"
+	assert_eq "report: calibration counts multiple choice only (the task row adds nothing)" \
+		"confidently wrong: 0|lucky guesses: 0|solid: 0" \
+		"$(f=$(mk_results "$TMP/rep-cal2"); result_append "$f" fx-t-1 task taught correct - -; report_summary "$f" "$BANK" | sed -n '/^calibration:/,$p' | sed 1d | grep -v '^$' | tr '\n' '|' | sed 's/|$//')"
+}
+
+test_report_written_unscored() {
+	local f
+	f=$(mk_results "$TMP/rep-written")
+	result_append "$f" fx-mc-1 mc taught correct 3 a
+	result_append "$f" fx-w-1 written taught asked-pass - -
+	result_append "$f" fx-w-2 written new asked-discuss - -
+	result_append "$f" fx-w-1 written taught asked-discuss - -
+	assert_eq "report: written questions are counted on their own line" \
+		"written: 3 asked, 1 passed, 2 to discuss" "$(report_line "$f" written)"
+	assert_eq "report: and never touch the scores or the topic and difficulty totals" \
+		"taught: 1/1 (100%)|new: no questions|alpha: 1/1|1: 1/1" \
+		"$(report_summary "$f" "$BANK" | grep -E '^(taught|new|alpha|1):' | tr '\n' '|' | sed 's/|$//')"
+	assert_eq "report: a results file with no data rows says 'no questions' for both scores" \
+		"taught: no questions|new: no questions|written: 0 asked, 0 passed, 0 to discuss" \
+		"$(report_summary "$(mk_results "$TMP/rep-empty")" "$BANK" | grep -E '^(taught|new|written):' | tr '\n' '|' | sed 's/|$//')"
+	assert_eq "report: an empty results file reports cleanly under errexit and pipefail (ends with END)" \
+		END "$(strict_run report_summary "$TMP/rep-empty"/*.tsv "$BANK" | tail -1)"
+	assert_eq "report: a results file that does not exist -> rc 1 and a message" \
+		"1|yes" "$(rc=0; err=$(report_summary "$TMP/no-such.tsv" "$BANK" 2>&1 >/dev/null) || rc=$?; echo "$rc|$([[ -n $err ]] && echo yes || echo no)")"
+}
+
 test_q_field_first_colon
 test_q_field_crlf
 test_q_field_ignores_body
@@ -506,5 +761,15 @@ test_draw_missed_ignores_unknown_ids
 test_draw_history_helper_nonzero
 test_estimate_minutes
 test_pkg_installed_false_for_nonsense
+test_results_path_collision
+test_results_path_creates_dir
+test_result_append_columns
+test_result_append_rejects
+test_seen_and_missed
+test_history_empty_or_missing
+test_missed_ignores_unknown_ids_in_report
+test_report_two_scores_independent
+test_report_calibration
+test_report_written_unscored
 
 if finish; then exit 0; else exit 1; fi

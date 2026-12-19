@@ -123,9 +123,9 @@ bank_questions() {
 # The history helpers may exit non-zero on an empty history (a grep with no
 # match); that is an empty history, so their status is ignored.
 #
-# Task 4 supplies seen_ids RESULTSDIR (one question id per line) and
-# missed_ids RESULTSDIR (id<TAB>miss count per line); they are only called
-# when the results directory exists.
+# It calls seen_ids RESULTSDIR (one question id per line) and missed_ids
+# RESULTSDIR (id<TAB>miss count per line), from the results section below;
+# they are only called when the results directory exists.
 # ---------------------------------------------------------------------------
 
 # pkg_installed PKG -- is the Debian package installed? False off Linux, and
@@ -314,4 +314,198 @@ estimate_minutes() {
 		esac
 	done
 	printf '%d\n' "$total"
+}
+
+# ---------------------------------------------------------------------------
+# Results files and the report
+#
+# One run writes one TSV in the results directory. Its first row is a header,
+# then one row per question:
+#
+#   qid  type  scope  result  confidence  timestamp  answer
+#
+#   result      correct wrong unanswered skipped asked-pass asked-discuss
+#   confidence  1 2 3, or - for tasks and written questions
+#   timestamp   UTC, ISO 8601
+#   answer      the letter picked (a-e), or -
+#
+# Every reader skips the header, ignores rows with fewer than seven columns and
+# files that are not tab-separated results, and returns empty output with
+# status 0 when the directory is missing or empty: it is safe under errexit.
+# ---------------------------------------------------------------------------
+
+RESULTS_HEADER=$'qid\ttype\tscope\tresult\tconfidence\ttimestamp\tanswer'
+
+# results_path RESULTSDIR MODE SEED -- create RESULTSDIR if it is missing, make a
+# new results file holding only the header row, and print its path. The name is
+# <date>-<mode>-<seed>.tsv; when that exists, -2, -3, ... goes before .tsv. The
+# file is made with noclobber, so two runs can never share or overwrite one.
+results_path() {
+	local dir=$1 mode=$2 seed=$3 day base path n=1
+	mkdir -p -- "$dir"
+	day=$(date -u +%Y-%m-%d)
+	base=$dir/$day-$mode-$seed
+	path=$base.tsv
+	while ! (set -o noclobber && printf '%s\n' "$RESULTS_HEADER" >"$path") 2>/dev/null; do
+		n=$((n + 1))
+		path=$base-$n.tsv
+		if ((n > 999)); then
+			echo "results_path: cannot make a results file in $dir" >&2
+			return 1
+		fi
+	done
+	printf '%s\n' "$path"
+}
+
+# result_append TSV QID TYPE SCOPE RESULT CONFIDENCE ANSWER -- add one row, with
+# the current UTC time as column 6. Anything that would make a bad row is
+# refused with a message on stderr and nothing is written.
+result_append() {
+	if (($# != 7)); then
+		echo "result_append: want TSV QID TYPE SCOPE RESULT CONFIDENCE ANSWER" >&2
+		return 1
+	fi
+	local tsv=$1 qid=$2 type=$3 scope=$4 result=$5 conf=$6 answer=$7
+	local tab=$'\t' nl=$'\n' field
+	for field in "$qid" "$type" "$scope" "$result" "$conf" "$answer"; do
+		if [[ -z $field || $field == *"$tab"* || $field == *"$nl"* ]]; then
+			echo "result_append: a field is empty or holds a tab or newline" >&2
+			return 1
+		fi
+	done
+	case $result in
+	correct | wrong | unanswered | skipped | asked-pass | asked-discuss) ;;
+	*)
+		echo "result_append: bad result '$result'" >&2
+		return 1
+		;;
+	esac
+	case $conf in
+	1 | 2 | 3 | -) ;;
+	*)
+		echo "result_append: bad confidence '$conf' (want 1, 2, 3 or -)" >&2
+		return 1
+		;;
+	esac
+	case $answer in
+	a | b | c | d | e | -) ;;
+	*)
+		echo "result_append: bad answer '$answer' (want a-e or -)" >&2
+		return 1
+		;;
+	esac
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$qid" "$type" "$scope" "$result" "$conf" \
+		"$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$answer" >>"$tsv"
+}
+
+# seen_ids RESULTSDIR -- every question id in any results file, once each. It
+# includes ids that are no longer in the bank; callers filter those.
+seen_ids() {
+	[[ -d $1 ]] || return 0
+	find "$1" -maxdepth 1 -type f -name '*.tsv' -exec awk -F'\t' '
+		NF >= 7 && $1 != "qid" && $1 != "" { print $1 }
+	' {} + | LC_ALL=C sort -u
+}
+
+# missed_ids RESULTSDIR -- "id<TAB>count" for each question with at least one
+# wrong row, most missed first, ties by id. Unanswered and skipped are not misses.
+missed_ids() {
+	[[ -d $1 ]] || return 0
+	find "$1" -maxdepth 1 -type f -name '*.tsv' -exec awk -F'\t' '
+		NF >= 7 && $1 != "qid" && $4 == "wrong" { print $1 }
+	' {} + | LC_ALL=C sort | uniq -c |
+		awk '{ printf "%s\t%d\n", $2, $1 }' |
+		LC_ALL=C sort -t "$(printf '\t')" -k2,2nr -k1,1
+}
+
+# bank_lookup BANKDIR -- "qid<TAB>topic<TAB>scope<TAB>difficulty" per question,
+# one line each. A question's id is its file name (lint keeps the two equal).
+bank_lookup() {
+	local file
+	while IFS= read -r file; do
+		[[ -n $file ]] || continue
+		printf '%s\t%s\t%s\t%s\n' "$(q_id "$file")" "$(q_field "$file" topic)" \
+			"$(q_field "$file" scope)" "$(q_field "$file" difficulty)"
+	done <<<"$(bank_questions "$1" || true)"
+}
+
+# report_summary TSV BANKDIR -- a plain-text report of one results file.
+#
+# Topic, scope and difficulty come from the bank, so a row for a question that
+# is no longer there is ignored entirely. Only mc and task rows with a result of
+# correct, wrong or unanswered are scored; skipped rows are left out of every
+# total; written questions are counted on their own line and never scored.
+report_summary() {
+	local tsv=$1 lookup
+	if [[ ! -f $tsv ]]; then
+		echo "report_summary: no results file $tsv" >&2
+		return 1
+	fi
+	lookup=$(bank_lookup "$2" | tr '\n' ';')
+	awk -F'\t' -v lookup="$lookup" '
+		BEGIN {
+			n = split(lookup, rec, ";")
+			for (i = 1; i <= n; i++) {
+				if (rec[i] == "") continue
+				split(rec[i], f, "\t")
+				known[f[1]] = 1
+				topic[f[1]] = f[2]
+				scope[f[1]] = f[3]
+				diff[f[1]] = f[4]
+			}
+		}
+		function pct(c, t) { return int(100 * c / t + 0.5) }
+		function line(label, c, t) {
+			if (t == 0) printf "%s: no questions\n", label
+			else printf "%s: %d/%d (%d%%)\n", label, c, t, pct(c, t)
+		}
+		# Insertion sort of the keys of arr into order[1..count].
+		function keys(arr, order,    k, i, j, count, tmp) {
+			count = 0
+			for (k in arr) {
+				order[++count] = k
+				for (j = count; j > 1 && order[j] < order[j - 1]; j--) {
+					tmp = order[j]; order[j] = order[j - 1]; order[j - 1] = tmp
+				}
+			}
+			return count
+		}
+		NF >= 7 && $1 != "qid" && ($1 in known) {
+			type = $2; result = $4; conf = $5
+			if (type == "written") {
+				if (result == "asked-pass") { asked++; passed++ }
+				else if (result == "asked-discuss") { asked++; discuss++ }
+				next
+			}
+			if (type != "mc" && type != "task") next
+			if (result != "correct" && result != "wrong" && result != "unanswered") next
+			s = scope[$1]; t = topic[$1]; d = diff[$1]
+			total[s]++; tt[t]++; dt[d]++
+			if (result == "correct") { right[s]++; tr[t]++; dr[d]++ }
+			if (type == "mc") {
+				if (conf == 3 && result == "wrong") confwrong++
+				if (conf == 1 && result == "correct") lucky++
+				if (conf == 3 && result == "correct") solid++
+			}
+		}
+		END {
+			print "score by scope:"
+			line("taught", right["taught"], total["taught"])
+			line("new", right["new"], total["new"])
+			printf "written: %d asked, %d passed, %d to discuss\n", asked, passed, discuss
+			print ""
+			print "by topic:"
+			count = keys(tt, order)
+			for (i = 1; i <= count; i++) printf "%s: %d/%d\n", order[i], tr[order[i]], tt[order[i]]
+			print ""
+			print "by difficulty:"
+			count = keys(dt, order)
+			for (i = 1; i <= count; i++) printf "%s: %d/%d\n", order[i], dr[order[i]], dt[order[i]]
+			print ""
+			print "calibration:"
+			printf "confidently wrong: %d\n", confwrong
+			printf "lucky guesses: %d\n", lucky
+			printf "solid: %d\n", solid
+		}
+	' "$tsv"
 }
