@@ -4,6 +4,7 @@
 #
 #     tools/vmtest.sh lab1          # prove lab1 still behaves
 #     tools/vmtest.sh lab2 --keep   # leave the synced repo in the machine to poke at
+#     tools/vmtest.sh exam:exam/bank/core-linux/core-t01   # one hands-on exam task
 #
 # This is the repo's test suite. A lab is "well-formed" when all of these
 # hold, which is what this script asserts:
@@ -11,6 +12,7 @@
 #   1. setup.sh plants cleanly on a fresh machine
 #   2. check.sh FAILS afterwards -- a lab nobody can fail teaches nothing
 #   3. solutions/bennett.sh takes it to all-green in one run
+#      (an exam task is the same lifecycle with its own solve.sh)
 #   4. re-running setup.sh from the SOLVED state breaks it again
 #   5. teardown.sh leaves behind nothing this script knows how to look for
 #   6. the learner's sudo still works afterwards
@@ -36,8 +38,43 @@ KEEP=${2:-}
 SELFTEST=${LLWL_SELFTEST:-}
 SELFTEST_FIRED=0
 
-[[ -n $LAB ]] || { echo "usage: $0 <lab-name> [--keep]" >&2; exit 2; }
-[[ -d $REPO/exercises/$LAB ]] || { echo "no such lab: $LAB" >&2; exit 2; }
+[[ -n $LAB ]] || { echo "usage: $0 <lab-name | exam:<question stem>> [--keep]" >&2; exit 2; }
+
+# An exam task is named by the repo-relative path of its question stem, without
+# the .q or .d: exam:exam/bank/core-linux/core-t01 runs core-t01.d. The stem
+# ends up in paths and in a command line run inside the machine, so it is held
+# to a narrow alphabet and to plain path segments here, on the host, before it
+# goes anywhere near either.
+TASK_STEM=
+if [[ $LAB == exam:* ]]; then
+	TASK_STEM=${LAB#exam:}
+	task_usage() {
+		echo "$1" >&2
+		echo "usage: $0 exam:<repo-relative path of the question stem, no .q or .d> [--keep]" >&2
+		echo "  for example: $0 exam:tools/fixtures/exam-bank/alpha/fx-t-1" >&2
+		exit 2
+	}
+	[[ -n $TASK_STEM ]] || task_usage "exam: needs a question stem after the colon"
+	[[ $TASK_STEM =~ ^[A-Za-z0-9._/-]+$ ]] ||
+		task_usage "bad task stem '$TASK_STEM': only letters, digits, dot, dash, underscore and slash are allowed"
+	# Padded with a slash each side so the first and last segment are tested
+	# like any other: a leading or trailing slash gives an empty segment.
+	case /$TASK_STEM/ in
+	*/../* | */./* | *//*) task_usage "bad task stem '$TASK_STEM': it must be a relative path with no empty, '.' or '..' segment" ;;
+	esac
+	[[ -f $REPO/$TASK_STEM.q ]] || task_usage "no such question: $TASK_STEM.q is not in the repo"
+	[[ -d $REPO/$TASK_STEM.d ]] || task_usage "$TASK_STEM is not a hands-on task: $TASK_STEM.d is not in the repo"
+	LAB_SRC=$REPO/$TASK_STEM.d
+	LAB_DIR=/tmp/llwl/$TASK_STEM.d
+	SOLVE=$LAB_DIR/solve.sh
+	SOLVE_NAME=solve.sh
+else
+	[[ -d $REPO/exercises/$LAB ]] || { echo "no such lab: $LAB" >&2; exit 2; }
+	LAB_SRC=$REPO/exercises/$LAB
+	LAB_DIR=/tmp/llwl/exercises/$LAB
+	SOLVE=$LAB_DIR/solutions/bennett.sh
+	SOLVE_NAME=solutions/bennett.sh
+fi
 
 # Everything that runs inside the machine goes through here, so swapping
 # OrbStack for lima or multipass means changing these two functions only.
@@ -107,6 +144,7 @@ SELFTEST_CATALOGUE=(
 	'leak-lvm|after-teardown|create a volume group named llwlselftestvg on a loop-attached image. The name is deliberately not llwlvg, so it cannot collide with the lab or with teardown'"'"'s allow-list; only the lvm source can see it'
 	'leak-export|after-teardown|export a directory to a documentation-range CIDR through a drop-in in /etc/exports.d named selftest-export.exports, not llwl-anything, so no LEFTOVER_GLOBS entry sees it and only the export source can'
 	'leak-container|after-teardown|create a stopped container named selftest-container from alpine:3. The name is not llwl-anything, so step 0 would never reap it as a stale lab object and only the container source can see it'
+	'leak-task|after-teardown|leave a file in the exam task state directory, /var/lib/llwl-exam/selftest-leak, the way a task whose teardown forgets part of its manifest does. Only the leftover sweep can see it: the task runtime removes its own manifest and state directory, so nothing is expected to remain there'
 	'widen-group|after-teardown|add an existing account to an existing group, which creates no file anywhere and shows up only as a changed member roster'
 )
 
@@ -174,6 +212,10 @@ selftest_cleanup() {
 	# call fails and is swallowed. The image is left alone; images are out
 	# of scope.
 	VM_ROOT docker rm --force selftest-container >/dev/null 2>&1 || true
+	# The one file, then rmdir and never rm -rf: a directory with anything
+	# else in it is somebody's state and stays.
+	VM_ROOT rm -f /var/lib/llwl-exam/selftest-leak >/dev/null 2>&1 || true
+	VM_ROOT rmdir /var/lib/llwl-exam >/dev/null 2>&1 || true
 }
 
 fire_sabotage() {
@@ -274,6 +316,13 @@ fire_sabotage() {
 		# on the machine (labs 1 to 3 do not install it; run this against a
 		# machine where it was installed by hand until lab 4 exists).
 		VM_ROOT docker create --name selftest-container alpine:3
+		;;
+	leak-task)
+		# The state directory is where every exam task keeps what it made, so
+		# a file here is exactly what a leaking teardown would leave. mkdir -p
+		# because a correct teardown has already removed the directory.
+		VM_ROOT mkdir -p /var/lib/llwl-exam
+		VM_ROOT touch /var/lib/llwl-exam/selftest-leak
 		;;
 	widen-group)
 		# games, not sudo or docker. The mechanism being tested is "an account
@@ -499,6 +548,10 @@ LEFTOVER_GLOBS=(
 	'/etc/llwl*'
 	'/var/log/llwl*'
 	'/var/lib/llwl-*'
+	# Already inside the glob above. Listed on its own because the exam task
+	# runtime keeps everything it makes here (its manifest included), so
+	# narrowing the broader pattern must not quietly stop the sweep seeing it.
+	'/var/lib/llwl-exam'
 	'/home/llwl*'
 	# Wildcarded at BOTH ends on purpose. A mount unit's filename is derived
 	# from its mountpoint, so a lab that mounts /srv/llwl-storage/alpha owns
@@ -564,12 +617,12 @@ step "sync the repo into $MACHINE"
 VM rm -rf /tmp/llwl
 VM mkdir -p /tmp/llwl
 tar --no-xattrs -C "$REPO" --exclude .git --exclude .superpowers --exclude .worktrees -cf - . | VM tar -C /tmp/llwl -xf -
-VM chmod +x "/tmp/llwl/exercises/$LAB/setup.sh" \
-	"/tmp/llwl/exercises/$LAB/check.sh" \
-	"/tmp/llwl/exercises/$LAB/teardown.sh"
-VM find "/tmp/llwl/exercises/$LAB/solutions" -name '*.sh' -exec chmod +x {} +
-
-LAB_DIR=/tmp/llwl/exercises/$LAB
+VM chmod +x "$LAB_DIR/setup.sh" "$LAB_DIR/check.sh" "$LAB_DIR/teardown.sh"
+if [[ -n $TASK_STEM ]]; then
+	VM chmod +x "$SOLVE"
+else
+	VM find "$LAB_DIR/solutions" -name '*.sh' -exec chmod +x {} +
+fi
 
 # Who owns which mess. teardown.sh promises to remove what setup.sh created and
 # nothing else, so the harness measures exactly that: names present in the
@@ -697,7 +750,7 @@ fi
 # and files of their own -- nfs-kernel-server brings a statd account with it --
 # and those belong to the machine's baseline. Installed afterwards they would
 # show up as something the lab leaked.
-REQUIRES=$REPO/exercises/$LAB/requires.txt
+REQUIRES=$LAB_SRC/requires.txt
 if [[ -f $REQUIRES ]]; then
 	step "0.5. install what $LAB requires"
 	packages=()
@@ -757,15 +810,15 @@ expect_check_failure() {
 step "2. check must FAIL on a freshly planted lab"
 expect_check_failure "check.sh passed on a freshly planted lab -- nothing is actually broken"
 
-step "3. the reference solution must take it to green"
-VM_ROOT "$LAB_DIR/solutions/bennett.sh" || fatal "solutions/bennett.sh exited non-zero"
+step "3. the reference solution ($SOLVE_NAME) must take it to green"
+VM_ROOT "$SOLVE" || fatal "$SOLVE_NAME exited non-zero"
 # What the solution created is the learner's. Accounts it made take their
 # private group with them when deleted, so teardown owes a clean-up of those
 # (see step 5); any other group is the learner's own design and is left alone.
 snapshot post-solution
 only_in_second "$(snap post-setup group)" "$(snap post-solution group)" >"$SNAPDIR/derived.learner-groups"
 only_in_second "$(snap post-setup passwd)" "$(snap post-solution passwd)" >"$SNAPDIR/derived.learner-users"
-VM bash -c "cd $LAB_DIR && ./check.sh" || fatal "check.sh still fails after bennett.sh"
+VM bash -c "cd $LAB_DIR && ./check.sh" || fatal "check.sh still fails after $SOLVE_NAME"
 
 step "4. re-planting a SOLVED lab must break it again"
 VM_ROOT "$LAB_DIR/setup.sh" || fatal "setup.sh failed when re-run over a solved lab"

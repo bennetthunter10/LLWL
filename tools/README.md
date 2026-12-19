@@ -15,10 +15,32 @@ A lab is well-formed when it plants cleanly, fails its own checker afterwards, g
 leaving behind nothing the harness knows how to look for. Run it before opening a PR that adds
 or changes a lab.
 
+### Running one exam task: `exam:<stem>`
+
+A hands-on exam question is a `<stem>.q` file with a `<stem>.d/` directory beside it, holding
+`setup.sh`, `check.sh`, `solve.sh`, `teardown.sh` and optionally `requires.txt`. The harness runs
+it through the same lifecycle as a lab, named by the repo-relative path of the stem, with no `.q`
+or `.d`:
+
+    tools/vmtest.sh exam:exam/bank/core-linux/core-t01
+    tools/vmtest.sh exam:tools/fixtures/exam-bank/alpha/fx-t-1 --keep
+
+What changes from a lab: the directory is `/tmp/llwl/<stem>.d` inside the machine, step 3 runs
+`solve.sh` as root where a lab runs `solutions/bennett.sh`, and the sync step makes those four
+scripts executable. Everything else, the sources, the snapshots, the leftover sweep and the
+sabotages, is the same. The stem is validated on the host before anything runs: letters, digits,
+dot, dash, underscore and slash only, relative, no empty, `.` or `..` segment, and both `<stem>.q`
+and `<stem>.d/` must exist. Anything else is a usage error, exit 2.
+
+A task's state lives in `/var/lib/llwl-exam`, and the task runtime removes its manifest and that
+directory when teardown is clean, so the leftover sweep expects nothing there afterwards.
+`LEFTOVER_GLOBS` lists it by name (the broader `/var/lib/llwl-*` already matches it).
+
 ### requires.txt
 
 A lab that needs packages the stock image lacks declares them in
-`exercises/<lab>/requires.txt`, one apt package per line. Blank lines and `#` comments are
+`exercises/<lab>/requires.txt`, one apt package per line. An exam task does the same in
+`<stem>.d/requires.txt`, read and validated identically. Blank lines and `#` comments are
 ignored; there is no other syntax. No file means no packages.
 
 The harness installs them **before** it takes the baseline snapshot, because packages bring users,
@@ -97,6 +119,14 @@ ordinary test and handing you a green.
 
 Damage is always undone, on every path, by an `EXIT` trap — `llwl-test` is reused by later runs and
 the harness does not get to leak either.
+
+`leak-task` is the one for exam tasks, and is run against a task rather than a lab:
+
+    LLWL_SELFTEST=leak-task tools/vmtest.sh exam:tools/fixtures/exam-bank/alpha/fx-t-1
+
+It leaves `/var/lib/llwl-exam/selftest-leak` after teardown, and only the leftover sweep can see it.
+It was watched going blind (exit 1, `SELFTEST FAIL`) with both `/var/lib/llwl-exam` and
+`/var/lib/llwl-*` removed from `LEFTOVER_GLOBS`, and caught by either one alone.
 
 Run `LLWL_SELFTEST=list tools/vmtest.sh lab1` (or any unknown name) to see the catalogue. **A new
 assertion is not finished until a sabotage has been seen defeating it and then caught by it.**

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
+#
+# Fixture task reference solution. Runs as root.
+
 set -euo pipefail
 
-# Fixture stub: inert on purpose.
-exit 0
+chmod 644 /var/lib/llwl-exam/fx1/file
