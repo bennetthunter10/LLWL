@@ -280,6 +280,25 @@ test_draw_same_seed_same_draw() {
 		"0|8|$a" "$(d_rc)|$(d_count)|$b"
 }
 
+# The draw must not depend on the awk it runs on (mawk ignores srand's seed
+# value, BSD awk and gawk have their own rand() streams). These orders are
+# fixed numbers: they were worked out independently with Park-Miller in
+# Python, and the same text has to pass on macOS awk and on mawk.
+test_draw_fixed_seed_exact_order() {
+	draw_capture EXAM_SEED=1
+	assert_eq "draw: seed 1 gives this exact order on every awk" \
+		"fx-mc-5 fx-mc-6 fx-mc-3 fx-t-1 fx-mc-1 fx-mc-4 fx-mc-2" "$(d_ids)"
+	draw_capture EXAM_SEED=2
+	assert_eq "draw: seed 2 gives this exact order on every awk" \
+		"fx-t-1 fx-mc-5 fx-mc-6 fx-mc-1 fx-mc-4 fx-mc-3 fx-mc-2" "$(d_ids)"
+	draw_capture EXAM_SEED=42
+	assert_eq "draw: seed 42 gives this exact order on every awk" \
+		"fx-mc-3 fx-mc-6 fx-mc-2 fx-mc-5 fx-mc-1 fx-t-1 fx-mc-4" "$(d_ids)"
+	draw_capture EXAM_SEED=0
+	assert_eq "draw: seed 0 is treated as seed 1" \
+		"fx-mc-5 fx-mc-6 fx-mc-3 fx-t-1 fx-mc-1 fx-mc-4 fx-mc-2" "$(d_ids)"
+}
+
 test_draw_different_seed_differs() {
 	local a b
 	draw_capture STUB_PKGS=llwl-no-such-package EXAM_SEED=1; a=$(d_ids)
@@ -372,12 +391,15 @@ test_draw_requires_parsing() {
 test_draw_live_unseen_first() {
 	local res=$TMP/results-live open_plain open_seen
 	mkdir -p "$res"
-	draw_capture STUB_PKGS=llwl-no-such-package STUB_SEEN="fx-mc-1 fx-mc-2 fx-mc-3 fx-t-1 fx-w-1" \
-		EXAM_MODE=live EXAM_RESULTS="$res"
-	assert_eq "draw: live mode draws the five unseen questions first" \
-		"fx-mc-4 fx-mc-5 fx-mc-6 fx-t-2 fx-w-2" "$(d_ids | cut -d' ' -f1-5 | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
-	assert_eq "draw: live mode then fills with the five seen ones" \
-		"fx-mc-1 fx-mc-2 fx-mc-3 fx-t-1 fx-w-1" "$(d_ids | cut -d' ' -f6-10 | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+	local seed
+	for seed in 1 2; do
+		draw_capture STUB_PKGS=llwl-no-such-package STUB_SEEN="fx-mc-1 fx-mc-2 fx-mc-3 fx-t-1 fx-w-1" \
+			EXAM_MODE=live EXAM_RESULTS="$res" EXAM_SEED=$seed
+		assert_eq "draw: live mode draws the five unseen questions first (seed $seed)" \
+			"fx-mc-4 fx-mc-5 fx-mc-6 fx-t-2 fx-w-2" "$(d_ids | cut -d' ' -f1-5 | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+		assert_eq "draw: live mode then fills with the five seen ones (seed $seed)" \
+			"fx-mc-1 fx-mc-2 fx-mc-3 fx-t-1 fx-w-1" "$(d_ids | cut -d' ' -f6-10 | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+	done
 	assert_eq "draw: seen_ids is called with the results directory" "$res" "$(cat "$TMP/stub.seen.arg")"
 	draw_capture STUB_PKGS=llwl-no-such-package STUB_SEEN="fx-mc-1 fx-mc-2" \
 		EXAM_MODE=live EXAM_RESULTS="$res" EXAM_COUNT=8
@@ -414,6 +436,12 @@ test_draw_missed_orders_by_count() {
 	first=$(d_ids)
 	draw_capture STUB_PKGS=llwl-no-such-package STUB_MISSED="$missed" EXAM_MISSED=1 EXAM_RESULTS="$res" EXAM_SEED=7
 	assert_eq "draw --missed: the same seed gives the same order, ties included" "$first" "$(d_ids)"
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_MISSED="$missed" EXAM_MISSED=1 EXAM_RESULTS="$res" EXAM_SEED=1
+	assert_eq "draw --missed: seed 1 breaks the ties in this exact order on every awk" \
+		"fx-mc-3 fx-mc-5 fx-mc-6 fx-mc-4 fx-mc-1" "$(d_ids)"
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_MISSED="$missed" EXAM_MISSED=1 EXAM_RESULTS="$res" EXAM_SEED=2
+	assert_eq "draw --missed: seed 2 breaks the ties in this exact order on every awk" \
+		"fx-mc-3 fx-mc-5 fx-mc-6 fx-mc-1 fx-mc-4" "$(d_ids)"
 }
 
 test_draw_missed_empty_history() {
@@ -1178,6 +1206,7 @@ test_lint_no_separator
 test_lint_links_use_curl_stub
 test_draw_same_seed_same_draw
 test_draw_different_seed_differs
+test_draw_fixed_seed_exact_order
 test_draw_count_honoured
 test_draw_task_cap
 test_draw_mode_filter

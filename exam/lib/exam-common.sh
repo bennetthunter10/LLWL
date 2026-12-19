@@ -184,11 +184,31 @@ task_missing_pkg() {
 	return 0
 }
 
-# shuffle_lines -- stdin lines in a random order fixed by EXAM_SEED. The
-# random number is printed with %.9f so sort -n never meets an exponent.
+# EXAM_AWK_PRNG -- awk source for a seeded generator that gives the same
+# numbers on every awk. srand() and rand() do not: mawk (Ubuntu's default awk)
+# ignores the seed's value, and each awk has its own sequence. This is
+# Park-Miller, x = x * 16807 mod 2^31-1, in plain arithmetic; every value stays
+# below 2^53, so BSD awk, gawk and mawk agree exactly. Use it with -v s=SEED;
+# next_key() returns a number in (0, 1). The first few outputs are discarded so
+# neighbouring seeds such as 1 and 2 do not start out almost alike.
+EXAM_AWK_PRNG='
+	function next_key() {
+		x = (x * 16807) % 2147483647
+		return x / 2147483647
+	}
+	BEGIN {
+		x = s % 2147483647
+		if (x <= 0) x = 1
+		for (i = 0; i < 8; i++) next_key()
+	}
+'
+
+# shuffle_lines -- stdin lines in a random order fixed by EXAM_SEED. The key is
+# printed with %.9f so sort -n never meets an exponent.
 shuffle_lines() {
-	LC_ALL=C awk -v s="$EXAM_SEED" 'BEGIN { srand(s) } { printf "%.9f\t%s\n", rand(), $0 }' |
-		LC_ALL=C sort -n | cut -f2-
+	LC_ALL=C awk -v s="$EXAM_SEED" "$EXAM_AWK_PRNG"'
+		{ printf "%.9f\t%s\n", next_key(), $0 }
+	' | LC_ALL=C sort -n | cut -f2-
 }
 
 # q_id FILE -- the question id: the file name without .q.
@@ -245,9 +265,8 @@ draw_questions() {
 		fi
 		# Most missed first; equal counts in seeded random order.
 		ordered=$(printf '%s' "$ranked" | LC_ALL=C sort -t "$tab" -k2,2 |
-			LC_ALL=C awk -F'\t' -v s="$EXAM_SEED" '
-				BEGIN { srand(s) }
-				{ printf "%s\t%.9f\t%s\n", $1, rand(), $2 }
+			LC_ALL=C awk -F'\t' -v s="$EXAM_SEED" "$EXAM_AWK_PRNG"'
+				{ printf "%s\t%.9f\t%s\n", $1, next_key(), $2 }
 			' | LC_ALL=C sort -t "$tab" -k1,1nr -k2,2n | cut -f3)
 	else
 		if [[ -z $pool ]]; then
