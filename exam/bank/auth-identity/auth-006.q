@@ -4,7 +4,7 @@ type: mc
 scope: new
 difficulty: 2
 modes: open,closed,live
-links: https://web.mit.edu/kerberos/krb5-latest/doc/admin/conf_files/krb5_conf.html | https://sssd.io/docs/introduction.html
+links: https://web.mit.edu/kerberos/krb5-latest/doc/admin/conf_files/krb5_conf.html
 ---
 After a VM was restored from a snapshot, alice's Kerberos logins on node01 fail with "Clock skew too great". Other nodes work. What do you check first?
 a) The node's clock: it is probably off by more than the allowed skew, five minutes by default

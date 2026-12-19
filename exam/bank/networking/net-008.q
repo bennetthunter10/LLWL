@@ -10,4 +10,4 @@ On a RHEL-family node you run `firewall-cmd --add-port=8080/tcp` and clients can
 a) firewalld loads its rules from an iptables-save file at boot, and that file was never updated
 b) The reboot reset the active zone to `public`, which cannot hold custom ports
 c) Port rules persist only while the nftables service is enabled alongside firewalld
-d) The command changed the runtime configuration only; `--permanent` plus a reload stores it
+d) The command changed the runtime configuration only; add --permanent to store it, then reload

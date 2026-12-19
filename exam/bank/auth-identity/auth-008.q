@@ -1,7 +1,7 @@
 id: auth-008
 topic: auth-identity
 type: mc
-scope: taught
+scope: new
 difficulty: 2
 modes: open,closed,live
 links: man passwd(1) | man usermod(8) | man chage(1)

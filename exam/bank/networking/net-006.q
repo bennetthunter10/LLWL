@@ -1,7 +1,7 @@
 id: net-006
 topic: networking
 type: mc
-scope: taught
+scope: new
 difficulty: 2
 modes: open,closed,live
 links: man ss(8) | man ip(8)
