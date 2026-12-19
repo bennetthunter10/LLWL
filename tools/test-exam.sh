@@ -1328,7 +1328,9 @@ tt_write_mf() {
 	printf '%s\n' "$@" >"$TT/state/session.manifest"
 }
 tt_allowed() {
-	tt_eval $'if task_path_allowed "$T_P"; then echo yes; else echo no; fi' T_P="$1"
+	local p=$1
+	shift
+	tt_eval $'if task_path_allowed "$T_P"; then echo yes; else echo no; fi' T_P="$p" "$@"
 	tt_out
 }
 # tt_teardown ID [VAR=value ...] -- run task_teardown_standard as task ID.
@@ -1653,6 +1655,48 @@ test_session_start_refuses_untrusted_existing_manifest() {
 	tt_eval $'mkdir -p "$EXAM_STATE_DIR"; : >"$EXAM_STATE_DIR/session-$$.manifest"; rc=0; task_session_start || rc=$?; echo "rc=$rc"' EXAM_FAKE_EUID=0
 	assert_eq "session start: a pre-existing manifest owned by someone else is refused" \
 		"rc=1|yes" "$(grep '^rc=' "$TT/stdout")|$(tt_err_has 'not trusted')"
+}
+
+# findmnt --raw writes every byte >= 0x7f as \xNN, so a mount under a path with
+# such a byte in it could not be matched. Paths must be printable ASCII, under
+# any locale. The raw 0xff path cannot exist on the Mac (APFS wants UTF-8
+# names), so its teardown case checks only that the line is refused and kept.
+test_non_ascii_paths_refused() {
+	local s loc locs="C" p
+	tt_new
+	s=$TT/state
+	# One UTF-8 locale if the machine has one; the C locale is always run.
+	loc=$(locale -a 2>/dev/null | grep -i 'utf-\{0,1\}8' | head -1 || true)
+	if [[ -n $loc ]]; then locs="C $loc"; fi
+	mkdir -p "$TTBASE/bin-rm"
+	cat >"$TTBASE/bin-rm/rm" <<'STUB'
+#!/usr/bin/env bash
+printf 'rm %s\n' "$*" >>"$TT_LOG"
+exec /bin/rm "$@"
+STUB
+	chmod +x "$TTBASE/bin-rm/rm"
+	for loc in $locs; do
+		tt_new
+		s=$TT/state
+		assert_eq "[$loc] task_path_allowed: a UTF-8 é, a raw 0xff byte, DEL, and the llwl-exam- prefix route are all refused; plain ASCII still passes" \
+			"no no no no yes yes" \
+			"$(tt_allowed "$s/café" LC_ALL="$loc") $(tt_allowed "$s/caf"$'\xff' LC_ALL="$loc") $(tt_allowed "$s/a"$'\x7f' LC_ALL="$loc") $(tt_allowed "/srv/llwl-exam-café" LC_ALL="$loc") $(tt_allowed "$s/with space" LC_ALL="$loc") $(tt_allowed "$s/a~z" LC_ALL="$loc")"
+		mkdir -p "$s/café/sub"
+		printf '%s\n' "$s/caf\\xc3\\xa9/sub" >"$TT/mounts"
+		tt_write_mf "t1 path $s/café" "t1 path $s/caf"$'\xff'
+		tt_teardown t1 LC_ALL="$loc" STUB_MOUNTS="$TT/mounts" PATH="$TTBASE/bin-rm:$TSTUB:$PATH"
+		assert_eq "[$loc] a path entry with non-ASCII bytes: refused, rc 1, directory left, no rm, both lines kept" \
+			"1|yes|0|2" \
+			"$(tt_rc)|$(tt_exists "$s/café/sub")|$(grep -c '^rm ' "$TT/log" || true)|$(wc -l <"$s/session.manifest" | tr -d ' ')"
+		for p in "$s/café" "$s/café/"; do
+			printf 'llwl-exam-u1:x:900:900::%s:/bin/sh\n' "$p" >"$TT/db/passwd"
+			: >"$TT/log"
+			tt_write_mf "t1 user llwl-exam-u1"
+			tt_teardown t1 LC_ALL="$loc"
+			assert_eq "[$loc] a home with non-ASCII bytes ($p): the account goes, --remove is not used" \
+				"userdel -- llwl-exam-u1" "$(tt_log)"
+		done
+	done
 }
 
 test_teardown_standard_cleans_up_when_empty() {
@@ -2025,5 +2069,6 @@ test_run_sigint_while_check_is_running
 test_teardown_standard_user_home_gate_symlinks_and_slashes
 test_manifest_ownership_and_mode_checked
 test_session_start_refuses_untrusted_existing_manifest
+test_non_ascii_paths_refused
 
 if finish; then exit 0; else exit 1; fi

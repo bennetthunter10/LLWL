@@ -45,12 +45,16 @@ EXAM_STATE_DIR=${EXAM_STATE_DIR:-/var/lib/llwl-exam}
 # ---------------------------------------------------------------------------
 
 # _task_clean_abs PATH -- print PATH without trailing slashes, or fail if it is
-# not absolute, is "/", has an empty, "." or ".." segment, or holds a control
-# character or a backslash.
+# not absolute, is "/", has an empty, "." or ".." segment, or holds anything but
+# printable ASCII (space to tilde) or a backslash. Every byte from 0x7f up is
+# refused because findmnt --raw writes each of them as \xNN, so a mount beneath
+# such a path could not be matched against it. LC_ALL=C makes the range a byte
+# comparison whatever locale the caller has.
 _task_clean_abs() {
+	local LC_ALL=C
 	local p=${1-} rest seg
 	[[ $p == /* ]] || return 1
-	case $p in *[[:cntrl:]]* | *\\*) return 1 ;; esac
+	case $p in *[!\ -~]* | *\\*) return 1 ;; esac
 	while [[ $p == */ ]]; do p=${p%/}; done
 	[[ -n $p ]] || return 1
 	rest=${p#/}
