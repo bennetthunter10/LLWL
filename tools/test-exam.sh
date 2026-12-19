@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# tools/test-exam.sh -- tests for exam/lib/exam-common.sh (parser, draw) and tools/lint-bank.sh.
+# tools/test-exam.sh -- tests for exam/lib/exam-common.sh (parser, draw, results),
+# tools/lint-bank.sh and the runner exam/exam.sh.
 #
 #     tools/test-exam.sh
 #
@@ -719,6 +720,437 @@ test_report_written_unscored() {
 		"1|yes" "$(rc=0; err=$(report_summary "$TMP/no-such.tsv" "$BANK" 2>&1 >/dev/null) || rc=$?; echo "$rc|$([[ -n $err ]] && echo yes || echo no)")"
 }
 
+# ---------------------------------------------------------------------------
+# The runner, exam/exam.sh
+#
+# Each test runs it as a subprocess, under the same bash that runs this file
+# ("$BASH"), against the fixture bank and a fresh results directory in $TMP,
+# with answers piped on stdin. A stub task library (EXAM_TASK_LIB) stands in for
+# the real task runtime; it logs every call to $STUB_LOG and returns the status
+# in STUB_TASK_RC (default 0), so nothing here touches the machine.
+#
+# run_exam INPUT [VAR=value ...] [FLAGS...] -- INPUT goes through printf %b to
+# stdin; leading VAR=value words become environment variables for the run. The
+# output, error text and exit status land in $TMP/run.{out,err,rc}; $RES is the
+# results directory (RUN_RES in the environment picks one that already exists).
+# ---------------------------------------------------------------------------
+
+EXAMSH=$HERE/../exam/exam.sh
+STUB_TASK_LIB=$TMP/stub-task.sh
+STUB_LOG=$TMP/stub.log
+RUN_N=0
+RES=
+
+cat >"$STUB_TASK_LIB" <<'STUB'
+task_session_start() { printf 'start\n' >>"$STUB_LOG"; }
+task_session_end() { printf 'end\n' >>"$STUB_LOG"; }
+task_run() {
+	printf 'run %s\n' "${1##*/}" >>"$STUB_LOG"
+	return "${STUB_TASK_RC:-0}"
+}
+STUB
+
+run_exam() {
+	local input=$1 rc=0
+	shift
+	RUN_N=$((RUN_N + 1))
+	RES=${RUN_RES:-$TMP/run-$RUN_N}
+	: >"$STUB_LOG"
+	(
+		export EXAM_BANK=$BANK EXAM_RESULTS=$RES EXAM_UNAME=Linux EXAM_TASK_LIB=$STUB_TASK_LIB STUB_LOG
+		unset EXAM_FAKE_ROOT STUB_TASK_RC
+		while [[ ${1:-} == [A-Z]*=* ]]; do
+			printf -v "${1%%=*}" '%s' "${1#*=}"
+			export "${1%%=*}"
+			shift
+		done
+		printf '%b' "$input" | "$BASH" "$EXAMSH" "$@"
+	) >"$TMP/run.out" 2>"$TMP/run.err" || rc=$?
+	printf '%s\n' "$rc" >"$TMP/run.rc"
+}
+
+r_rc() { tr -d '\n' <"$TMP/run.rc"; }
+# r_has TEXT -- is the whole line TEXT in stdout? r_err_has TEXT -- in stderr?
+r_has() { grep -Fxq -- "$1" "$TMP/run.out" && echo yes || echo no; }
+r_err_has() { grep -Fq -- "$1" "$TMP/run.err" && echo yes || echo no; }
+r_count() { grep -c -- "$1" "$TMP/run.out" || true; }
+# r_tsv -- the results file this run announced in its banner.
+r_tsv() { sed -n 's/^results: //p' "$TMP/run.out" | sed -n 1p; }
+# r_rows [TSV] -- the data rows as "qid result confidence answer", one per line.
+r_rows() {
+	awk -F'\t' 'NR > 1 { print $1 " " $4 " " $5 " " $7 }' "${1:-$(r_tsv)}"
+}
+r_rows_joined() { r_rows | tr '\n' '|' | sed 's/|$//'; }
+# r_line PATTERN -- the number of the first stdout line matching the pattern.
+r_line() { grep -n -m1 -- "$1" "$TMP/run.out" | cut -d: -f1 || true; }
+# r_seq -- Question headers as Q<n>, why lines as W, in the order they print.
+r_seq() {
+	grep -E '^(Question [0-9]+/|why: )' "$TMP/run.out" |
+		sed 's/^Question \([0-9]*\)\/.*/Q\1/; s/^why: .*/W/' | tr '\n' ' ' | sed 's/ $//' || true
+}
+
+MC3=$'3\na\n3\na\n3\na\n'
+
+test_run_open_feedback_after_each() {
+	run_exam "$MC3" --topics alpha --type mc --seed 3 --mode open
+	assert_eq "open: why follows every answer, before the next question" \
+		"0|Q1 W Q2 W Q3 W" "$(r_rc)|$(r_seq)"
+	assert_eq "open: a wrong answer shows the misconception, and the links of all three questions (5 in all)" \
+		"1|5" "$(r_count '^misconception (')|$(r_count '^Learn more: ')"
+}
+
+test_run_open_feedback_content() {
+	run_exam $'3\na\n' --topics beta --scope taught --type mc --seed 1
+	assert_eq "open: a wrong pick says the answer, why, the miss- line and the links" \
+		"yes|yes|yes|yes" \
+		"$(r_has '✘ the answer is b')|$(r_has 'why: ss -ltnp lists listening TCP sockets with their owning processes.')|$(r_has 'misconception (a): confuses disk usage with sockets')|$(r_has 'Learn more: man ss(8)')"
+	run_exam $'3\nb\n' --topics beta --scope taught --type mc --seed 1
+	assert_eq "open: a right pick says correct and shows no misconception line" \
+		"yes|0" "$(r_has '✔ correct')|$(r_count '^misconception')"
+}
+
+test_run_closed_no_feedback_until_end() {
+	run_exam "$MC3" --topics alpha --type mc --seed 3 --mode closed
+	assert_eq "closed: questions first, then the full review, a why for every question" \
+		"0|Q1 Q2 Q3 W W W" "$(r_rc)|$(r_seq)"
+	assert_eq "closed: no mark or link appears before the report" \
+		"yes|yes" \
+		"$([[ $(r_line '^score by scope:') -lt $(r_line '✔\|✘') ]] && echo yes || echo no)|$([[ $(r_line '^score by scope:') -lt $(r_line '^Learn more:') ]] && echo yes || echo no)"
+	assert_eq "closed: the end review covers the right answers too (2 right, 1 wrong)" \
+		"2|1|5" "$(r_count '^✔')|$(r_count '^✘')|$(r_count '^Learn more: ')"
+	run_exam $'\n' --topics alpha --type task --mode closed
+	assert_eq "closed: a hands-on task shows PASS only after the report" \
+		"yes|1" "$([[ $(r_line '^score by scope:') -lt $(r_line '^PASS') ]] && echo yes || echo no)|$(r_count '^PASS')"
+}
+
+test_run_live_mc_no_feedback_and_replay_line() {
+	run_exam $'3\na\n' --topics beta --scope taught --type mc --mode live --seed 4
+	assert_eq "live: a multiple choice question gets no feedback, then the report" \
+		"0|0|0|yes" "$(r_rc)|$(r_count '^why:')|$(r_count '✘')|$(r_has 'score by scope:')"
+	assert_eq "live: the end names the exact replay command, and does not run it" \
+		"yes|0" "$([[ $(grep -c "exam.sh review $(r_tsv)\$" "$TMP/run.out" || true) -eq 1 ]] && echo yes || echo no)|$(r_count '^you picked')"
+}
+
+test_run_live_task_pass_fail_and_pause() {
+	run_exam $'\n' --topics alpha --type task --mode live
+	assert_eq "live: a task shows PASS at once and asks to be talked through" \
+		"yes|yes|0" "$(r_has 'PASS')|$(r_has 'Talk me through what you did - press Enter when done.')|$(r_count '^why:')"
+	run_exam $'\n' STUB_TASK_RC=1 --topics alpha --type task --mode live
+	assert_eq "live: a failing task shows FAIL, and the row is wrong" \
+		"yes|fx-t-1 wrong - -" "$(r_has 'FAIL')|$(r_rows_joined)"
+}
+
+test_run_live_written_verdict() {
+	run_exam $'\np\n' --topics alpha --type written --mode live
+	assert_eq "live: written p -> asked-pass, confidence and answer -" \
+		"0|fx-w-1 asked-pass - -" "$(r_rc)|$(r_rows_joined)"
+	assert_eq "live: the prompt and the discuss prompt are shown, the model answer is not" \
+		"yes|yes|0|0" \
+		"$(r_has 'Explain the difference between a user and a group, in your own words.')|$(r_has 'press Enter when you have discussed it')|$(r_count 'identity that owns files')|$(r_count 'follow-up')"
+	run_exam $'\nd\n' --topics alpha --type written --mode live
+	assert_eq "live: written d -> asked-discuss" "fx-w-1 asked-discuss - -" "$(r_rows_joined)"
+	run_exam $'\nx\n\nzz\n' --topics alpha --type written --mode live
+	assert_eq "live: three bad verdicts record asked-discuss" "fx-w-1 asked-discuss - -" "$(r_rows_joined)"
+	assert_eq "live: the report counts it on the written line" \
+		"yes" "$(r_has 'written: 1 asked, 0 passed, 1 to discuss')"
+}
+
+test_run_confidence_then_answer_recorded() {
+	local tsv
+	run_exam $'2\nc\n' --topics beta --scope taught --type mc --seed 1
+	tsv=$(r_tsv)
+	assert_eq "TSV: confidence asked first and written in column 5, the pick in column 7" \
+		"fx-mc-5 wrong 2 c|mc|taught|7" \
+		"$(r_rows_joined)|$(awk -F'\t' 'NR == 2 { print $2 }' "$tsv")|$(awk -F'\t' 'NR == 2 { print $3 }' "$tsv")|$(awk -F'\t' 'NR == 2 { print NF }' "$tsv")"
+	assert_eq "the confidence prompt comes before the answer prompt" \
+		"yes" "$([[ $(r_line '^confidence (1-3)? ') -le $(r_line 'answer (a-d)? ') ]] && echo yes || echo no)"
+}
+
+test_run_writes_md_summary() {
+	local tsv md
+	run_exam "$MC3" --topics alpha --type mc --seed 3 --mode closed
+	tsv=$(r_tsv)
+	md=${tsv%.tsv}.md
+	assert_eq "the .md summary sits beside the TSV and names both scores" \
+		"yes|yes|yes" \
+		"$([[ -f $md ]] && echo yes || echo no)|$(grep -q '^taught: ' "$md" && echo yes || echo no)|$(grep -q '^new: ' "$md" && echo yes || echo no)"
+	assert_eq "the .md has the heading line and lists the miss" \
+		"# Exam results — closed, seed 3, $(date -u +%Y-%m-%d)|- fx-mc-2 (alpha): A config file contains the line below. Which key does the file set?" \
+		"$(sed -n 1p "$md")|$(grep '^- fx-mc-2' "$md")"
+}
+
+test_run_uppercase_answer() {
+	run_exam $'  3 \n  B  \n' --topics beta --scope taught --type mc --seed 1
+	assert_eq "an upper-case answer with spaces around it is accepted as b" \
+		"fx-mc-5 correct 3 b" "$(r_rows_joined)"
+}
+
+test_run_bad_input_reprompts_then_unanswered() {
+	run_exam $'2\nz\n\nq\n' --topics beta --scope taught --type mc --seed 1
+	assert_eq "three bad answers -> unanswered, confidence kept, answer -, two re-prompts" \
+		"0|fx-mc-5 unanswered 2 -|2" "$(r_rc)|$(r_rows_joined)|$(r_count '^please enter one of')"
+	run_exam $'x\n9\n\n' --topics beta --scope taught --type mc --seed 1
+	assert_eq "three bad confidences -> unanswered with confidence -, and no answer is asked" \
+		"fx-mc-5 unanswered - -|0" "$(r_rows_joined)|$(r_count '^answer (')"
+	run_exam $'2\nz\nb\n' --topics beta --scope taught --type mc --seed 1
+	assert_eq "a bad answer followed by a good one is just re-asked" \
+		"fx-mc-5 correct 2 b" "$(r_rows_joined)"
+}
+
+test_run_eof_records_remaining_unanswered() {
+	run_exam $'3\na\n' --topics alpha --type mc --seed 3
+	assert_eq "EOF after one answer -> 3 rows, the other two unanswered, exit 0, .md written" \
+		"0|3|2|yes" \
+		"$(r_rc)|$(r_rows | wc -l | tr -d ' ')|$(r_rows | grep -c ' unanswered - -$' || true)|$([[ -f $(r_tsv | sed 's/\.tsv$/.md/') ]] && echo yes || echo no)"
+	run_exam $'2\n' --topics beta --scope taught --type mc --seed 1
+	assert_eq "EOF between confidence and answer -> unanswered, keeping the confidence typed" \
+		"fx-mc-5 unanswered 2 -" "$(r_rows_joined)"
+	run_exam "" --topics alpha --type mc,written --mode live --seed 1
+	assert_eq "EOF at the first prompt in live: mc unanswered, written asked-discuss" \
+		"0|3|1" \
+		"$(r_rc)|$(r_rows | grep -c ' unanswered - -$' || true)|$(r_rows | grep -c '^fx-w-1 asked-discuss - -$' || true)"
+}
+
+# With nothing on stdin, a task that is reached before the first multiple choice
+# prompt runs and passes (the stub needs no input); one that is not reached is
+# skipped, and then no task session ever starts. Either way the log must agree
+# with the row, whatever order the draw gave.
+test_run_eof_task_consistent() {
+	local seed ok=0 row log
+	for seed in 1 2 3 4 5 6; do
+		run_exam "" --topics alpha --type mc,task --seed "$seed"
+		row=$(r_rows | grep '^fx-t-1 ' || true)
+		log=$(tr '\n' ' ' <"$STUB_LOG" | sed 's/ $//')
+		if [[ $(r_rows | grep -c ' unanswered - -$' || true) == 3 ]]; then
+			if [[ $row == "fx-t-1 correct - -" && $log == "start run fx-t-1.q end" ]] ||
+				[[ $row == "fx-t-1 skipped - -" && -z $log ]]; then
+				ok=$((ok + 1))
+			fi
+		fi
+	done
+	assert_eq "EOF: a task row is correct with one start-run-end, or skipped with no session, for 6 seeds" 6 "$ok"
+}
+
+# sigint_run WAIT FLAGS... -- start the runner with job control on (set -m), so
+# it keeps SIGINT enabled, reading a FIFO this test holds open and never writes
+# to. When WAIT shows up in its output it is blocked at that prompt; it gets an
+# INT. Output lands in $TMP/int.out, its exit status in $TMP/int.rc. None of
+# this depends on which questions the draw picks.
+sigint_run() {
+	local wait_for=$1 fifo=$TMP/int.fifo
+	shift
+	rm -f "$fifo"
+	mkfifo "$fifo"
+	: >"$STUB_LOG"
+	RUN_N=$((RUN_N + 1))
+	RES=$TMP/run-$RUN_N
+	(
+		set -m
+		exec 3<>"$fifo"
+		env EXAM_BANK="$BANK" EXAM_RESULTS="$RES" EXAM_UNAME=Linux EXAM_TASK_LIB="$STUB_TASK_LIB" \
+			STUB_LOG="$STUB_LOG" "$BASH" "$EXAMSH" "$@" <&3 >"$TMP/int.out" 2>"$TMP/int.err" &
+		pid=$!
+		tries=0
+		while ! grep -q -- "$wait_for" "$TMP/int.out" 2>/dev/null; do
+			tries=$((tries + 1))
+			if ((tries > 100)) || ! kill -0 "$pid" 2>/dev/null; then break; fi
+			sleep 0.1
+		done
+		kill -INT "$pid" 2>/dev/null || true
+		rc=0
+		wait "$pid" 2>/dev/null || rc=$?
+		printf '%s\n' "$rc" >"$TMP/int.rc"
+	) 2>/dev/null
+}
+
+int_tsv() { sed -n 's/^results: //p' "$TMP/int.out" | sed -n 1p; }
+
+test_run_sigint_writes_partial_results_exit_130() {
+	local tsv
+	sigint_run 'confidence (1-3)? ' --topics alpha --type mc --seed 3
+	tsv=$(int_tsv)
+	assert_eq "SIGINT at the first question: exit 130, all three recorded unanswered, whole rows" \
+		"130|3|3|yes" \
+		"$(cat "$TMP/int.rc")|$(awk -F'\t' 'NR > 1 && $4 == "unanswered" && NF == 7 { n++ } END { print n + 0 }' "$tsv")|$(awk -F'\t' 'NR > 1 { n++ } END { print n + 0 }' "$tsv")|$([[ -f ${tsv%.tsv}.md ]] && echo yes || echo no)"
+	assert_eq "SIGINT: a message says the run was interrupted" \
+		1 "$(grep -c '^interrupted' "$TMP/int.out" || true)"
+}
+
+# The task has run and passed when the runner waits at the explain-it-back
+# pause. The INT must keep that result and end the task session exactly once.
+test_run_sigint_ends_task_session_once() {
+	local tsv
+	sigint_run 'Talk me through' --mode live --topics alpha --type task --seed 1
+	tsv=$(int_tsv)
+	assert_eq "SIGINT at the pause: exit 130, the finished task stays correct" \
+		"130|fx-t-1 correct - -" \
+		"$(cat "$TMP/int.rc")|$(awk -F'\t' 'NR == 2 { print $1 " " $4 " " $5 " " $7 }' "$tsv")"
+	assert_eq "SIGINT: the task session started once and ended once, in that order" \
+		"start|run fx-t-1.q|end|3" \
+		"$(sed -n 1p "$STUB_LOG")|$(sed -n 2p "$STUB_LOG")|$(sed -n 3p "$STUB_LOG")|$(wc -l <"$STUB_LOG" | tr -d ' ')"
+}
+
+test_run_refuses_root() {
+	run_exam "" EXAM_FAKE_ROOT=1 --topics alpha
+	assert_eq "root: exit 1, a message about sudo, no results directory made" \
+		"1|yes|no" "$(r_rc)|$(r_err_has 'not with sudo')|$([[ -d $RES ]] && echo yes || echo no)"
+}
+
+test_run_task_skipped_without_linux_or_pkg() {
+	run_exam $'3\na\n3\na\n3\na\n' EXAM_UNAME=Darwin --topics alpha --seed 1
+	assert_eq "not Linux: tasks are dropped with one banner note, and no task session starts" \
+		"0|yes|1|0" \
+		"$(r_rc)|$(r_has 'hands-on tasks need Linux, skipping them')|$(r_count '^hands-on tasks need Linux')|$(grep -c . "$STUB_LOG" || true)"
+	assert_eq "not Linux: only the three multiple choice questions were drawn" \
+		"yes" "$(r_has 'questions: 3 (up to 4 hands-on tasks)')"
+	run_exam "" EXAM_UNAME=Darwin --type task
+	assert_eq "not Linux: asking for only tasks is a usage error" \
+		"2|yes" "$(r_rc)|$(r_err_has 'need Linux')"
+	run_exam "" --topics beta --seed 1
+	assert_eq "a task whose package is missing is skipped with the reason named" \
+		"yes|yes" "$(r_has 'questions: 3 (up to 4 hands-on tasks)')|$(r_err_has 'skipped (needs llwl-no-such-package): fx-t-2')"
+}
+
+test_run_task_result_mapping() {
+	local rc want
+	for rc in 0:correct 1:wrong 3:skipped; do
+		want=${rc#*:}
+		run_exam $'\n' STUB_TASK_RC="${rc%%:*}" --topics alpha --type task --seed 1
+		assert_eq "task_run status ${rc%%:*} is recorded as $want; one start, one end" \
+			"fx-t-1 $want - -|start run fx-t-1.q end" \
+			"$(r_rows_joined)|$(tr '\n' ' ' <"$STUB_LOG" | sed 's/ $//')"
+	done
+	run_exam $'\n' --topics alpha --type task --seed 1
+	assert_eq "open: a task shows PASS, its why and its links" \
+		"yes|yes|yes" \
+		"$(r_has 'PASS')|$(r_has 'why: A fixture task has no answer; its check script is the answer.')|$(r_has 'Learn more: man chmod(1)')"
+}
+
+test_run_task_without_runtime_stub() {
+	run_exam $'\n' EXAM_TASK_LIB="$TMP/no-such-task-lib.sh" --topics alpha --type task --seed 1
+	assert_eq "without a task runtime the built-in stub skips the task with a note" \
+		"0|fx-t-1 skipped - -|yes" "$(r_rc)|$(r_rows_joined)|$([[ $(r_count 'not available') -ge 1 ]] && echo yes || echo no)"
+}
+
+test_run_empty_pool_exit_2() {
+	run_exam "" --topics nosuchtopic
+	assert_eq "empty pool: exit 2, the draw's message, no results file left behind" \
+		"2|yes|0" "$(r_rc)|$(r_err_has 'no questions match')|$(find "$RES" -name '*.tsv' 2>/dev/null | wc -l | tr -d ' ')"
+}
+
+test_run_defaults_per_mode() {
+	run_exam "" --mode open
+	assert_eq "open banner: mode, 7 drawn, cap 4" \
+		"yes|yes" "$(r_has 'mode: open')|$(r_has 'questions: 7 (up to 4 hands-on tasks)')"
+	run_exam "" --mode closed
+	assert_eq "closed banner: cap 3" "yes" "$(r_has 'questions: 7 (up to 3 hands-on tasks)')"
+	run_exam "" --mode live
+	assert_eq "live banner: cap 2, the two written questions drawn too" "yes" "$(r_has 'questions: 9 (up to 2 hands-on tasks)')"
+	run_exam "" --count 2 --seed 77
+	assert_eq "--count overrides the count only, the seed and a minutes estimate are in the banner" \
+		"yes|yes|yes" "$(r_has 'questions: 2 (up to 4 hands-on tasks)')|$(r_has 'seed: 77')|$([[ $(r_count '^about [0-9]* minutes$') -eq 1 ]] && echo yes || echo no)"
+	run_exam "" --seed 12 --topics alpha --type mc
+	assert_eq "the minutes estimate is 1 per multiple choice" "yes" "$(r_has 'about 3 minutes')"
+}
+
+test_run_default_seed_is_printed() {
+	run_exam "" --topics alpha --type mc
+	assert_eq "without --seed one is chosen from the clock and printed" \
+		"1" "$(r_count '^seed: [1-9][0-9]*$')"
+}
+
+test_run_validation_errors() {
+	local args words
+	for args in "--mode exam" "--count 0" "--count abc" "--count -3" "--seed 0" "--difficulty 4" \
+		"--scope core" "--type quiz" "--type mc,,task" "--bogus" "stray" "--count" "--mode"; do
+		IFS=' ' read -r -a words <<<"$args"
+		run_exam "" "${words[@]}"
+		assert_eq "usage error: '$args' -> exit 2, a message and the --help hint, nothing run" \
+			"2|yes|yes|0" "$(r_rc)|$([[ -s $TMP/run.err ]] && echo yes || echo no)|$(r_err_has -- '--help')|$(r_count '^mode:')"
+	done
+}
+
+test_run_help() {
+	run_exam "" --help
+	assert_eq "--help: usage on stdout, exit 0" "0|1" "$(r_rc)|$(r_count '^Usage:')"
+}
+
+test_run_missed_empty_history() {
+	run_exam "" --missed
+	assert_eq "--missed with no history: exit 2 and 'nothing missed yet'" \
+		"2|yes" "$(r_rc)|$(r_err_has 'nothing missed yet')"
+}
+
+test_run_missed_replays_history() {
+	local hist=$TMP/run-hist a
+	mkdir -p "$hist"
+	a=$(results_path "$hist" open 1)
+	result_append "$a" fx-mc-5 mc taught wrong 3 a
+	result_append "$a" fx-mc-4 mc new correct 3 a
+	RUN_RES=$hist run_exam $'3\nb\n' --missed --seed 5
+	assert_eq "--missed draws only the missed question and records the retry as a new file" \
+		"0|yes|fx-mc-5 correct 3 b" "$(r_rc)|$(r_has 'questions: 1 (up to 4 hands-on tasks)')|$(r_rows_joined)"
+}
+
+mk_review_history() {
+	local dir=$1 f
+	f=$(results_path "$dir" live 9)
+	result_append "$f" fx-mc-5 mc taught wrong 3 a
+	result_append "$f" fx-mc-4 mc new correct 2 a
+	result_append "$f" fx-mc-6 mc new unanswered - -
+	result_append "$f" fx-w-1 written taught asked-discuss - -
+	result_append "$f" fx-w-2 written new asked-pass - -
+	result_append "$f" ghost-1 mc taught wrong 3 a
+	printf '%s\n' "$f"
+}
+
+test_review_replays_misses_with_misconception() {
+	local f
+	f=$(mk_review_history "$TMP/rev1")
+	run_exam "" review "$f"
+	assert_eq "review: a wrong row shows the question, the pick, the answer, why, the miss line and links" \
+		"0|yes|yes|yes|yes|yes|yes|yes" \
+		"$(r_rc)|$(r_has '✘ wrong')|$(r_has 'Which command shows which process listens on TCP port 22?')|$(r_has 'you picked: a')|$(r_has 'correct answer: b')|$(r_has 'why: ss -ltnp lists listening TCP sockets with their owning processes.')|$(r_has 'misconception (a): confuses disk usage with sockets')|$(r_has 'Learn more: man ss(8)')"
+	assert_eq "review: an unanswered row says the pick was nothing and has no miss line for it" \
+		"yes|1" "$(r_has 'you picked: nothing')|$(r_count '^misconception')"
+	assert_eq "review: right answers and passed written questions are not replayed" \
+		"0|0" "$(r_count 'Which command lists the IP addresses')|$(r_count 'Walk through what happens')"
+	assert_eq "review: an id that is not in the bank is skipped with a one-line note" \
+		"1|0" "$(r_count 'skipping ghost-1')|$(r_count '^ghost-1')"
+}
+
+test_review_written_asked_discuss() {
+	local f
+	f=$(mk_review_history "$TMP/rev2")
+	run_exam "" review "$f"
+	assert_eq "review: an asked-discuss row shows the prompt, the model answer and each follow-up" \
+		"yes|yes|yes|yes" \
+		"$(r_has 'Explain the difference between a user and a group, in your own words.')|$(r_has 'model: A user is an identity that owns files and runs processes; a group is a named set of users that share access.')|$(r_has 'follow-up: What happens to a running shell when you add its user to a group?')|$(r_has 'follow-up: Can a file have more than one group?')"
+}
+
+test_review_bad_file() {
+	run_exam "" review "$TMP/no-such-results.tsv"
+	assert_eq "review: a missing TSV -> exit 2 and a message" "2|yes" "$(r_rc)|$([[ -s $TMP/run.err ]] && echo yes || echo no)"
+	run_exam "" review
+	assert_eq "review: no file named -> exit 2" "2" "$(r_rc)"
+}
+
+test_review_no_bank() {
+	local f
+	f=$(results_path "$TMP/rev4" open 1)
+	run_exam "" EXAM_BANK="$TMP/no-such-bank" review "$f"
+	assert_eq "review: a missing bank -> exit 2 and a message, not a pile of skipped ids" \
+		"2|yes" "$(r_rc)|$(r_err_has 'no question bank')"
+}
+
+test_review_none_missed() {
+	local f
+	f=$(results_path "$TMP/rev3" open 1)
+	result_append "$f" fx-mc-4 mc new correct 2 a
+	run_exam "" review "$f"
+	assert_eq "review: a clean run says there is nothing to replay" "0|1" "$(r_rc)|$(r_count 'nothing to replay')"
+}
+
 test_q_field_first_colon
 test_q_field_crlf
 test_q_field_ignores_body
@@ -771,5 +1203,35 @@ test_missed_ignores_unknown_ids_in_report
 test_report_two_scores_independent
 test_report_calibration
 test_report_written_unscored
+test_run_open_feedback_after_each
+test_run_open_feedback_content
+test_run_closed_no_feedback_until_end
+test_run_live_mc_no_feedback_and_replay_line
+test_run_live_task_pass_fail_and_pause
+test_run_live_written_verdict
+test_run_confidence_then_answer_recorded
+test_run_writes_md_summary
+test_run_uppercase_answer
+test_run_bad_input_reprompts_then_unanswered
+test_run_eof_records_remaining_unanswered
+test_run_eof_task_consistent
+test_run_sigint_writes_partial_results_exit_130
+test_run_sigint_ends_task_session_once
+test_run_refuses_root
+test_run_task_skipped_without_linux_or_pkg
+test_run_task_result_mapping
+test_run_task_without_runtime_stub
+test_run_empty_pool_exit_2
+test_run_defaults_per_mode
+test_run_default_seed_is_printed
+test_run_validation_errors
+test_run_help
+test_run_missed_empty_history
+test_run_missed_replays_history
+test_review_replays_misses_with_misconception
+test_review_written_asked_discuss
+test_review_bad_file
+test_review_no_bank
+test_review_none_missed
 
 if finish; then exit 0; else exit 1; fi
