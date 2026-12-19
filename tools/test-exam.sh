@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# tools/test-exam.sh -- tests for exam/lib/exam-common.sh and tools/lint-bank.sh.
+# tools/test-exam.sh -- tests for exam/lib/exam-common.sh (parser, draw) and tools/lint-bank.sh.
 #
 #     tools/test-exam.sh
 #
@@ -213,6 +213,239 @@ STUB
 		"6|6" "$calls|$flags"
 }
 
+# ---------------------------------------------------------------------------
+# draw_questions, pkg_installed, estimate_minutes
+#
+# Every draw runs in a subshell, so errexit is live inside draw_questions the
+# way it is in the real runner and nothing a test sets leaks out. The three
+# functions draw_questions calls out to are stubbed inside that subshell, never
+# at file scope, so the real seen_ids and missed_ids (and their tests) are
+# untouched. The stubs read their data from variables the test passes:
+#
+#   STUB_PKGS    space-separated packages that count as installed
+#   STUB_SEEN    space-separated question ids that are already in the history
+#   STUB_MISSED  printf %b text of "id<TAB>count" lines
+#
+# The history stubs log the directory they were given to $TMP/stub.seen.arg
+# and $TMP/stub.missed.arg. draw_capture leaves the result in
+# $TMP/draw.{out,err,rc}; the d_* helpers read them back.
+
+# draw_capture [VAR=value ...] -- run draw_questions on the fixture bank with
+# default settings, the given variables overriding them.
+draw_capture() {
+	local rc=0 assignment
+	set +e
+	(
+		unset EXAM_RESULTS EXAM_TOPICS EXAM_SCOPE EXAM_DIFFICULTY EXAM_TYPES EXAM_MISSED
+		unset STUB_PKGS STUB_SEEN STUB_MISSED
+		export EXAM_BANK=$BANK EXAM_MODE=open EXAM_COUNT=25 EXAM_TASK_CAP=4 EXAM_SEED=1
+		for assignment in "$@"; do
+			printf -v "${assignment%%=*}" '%s' "${assignment#*=}"
+			export "${assignment%%=*}"
+		done
+		pkg_installed() { [[ " ${STUB_PKGS-} " == *" $1 "* ]]; }
+		seen_ids() {
+			printf '%s\n' "$1" >"$TMP/stub.seen.arg"
+			tr ' ' '\n' <<<"${STUB_SEEN-}"
+		}
+		missed_ids() {
+			printf '%s\n' "$1" >"$TMP/stub.missed.arg"
+			if [[ -n ${STUB_MISSED-} ]]; then printf '%b\n' "$STUB_MISSED"; fi
+		}
+		draw_questions
+	) >"$TMP/draw.out" 2>"$TMP/draw.err"
+	rc=$?
+	set -e
+	printf '%s\n' "$rc" >"$TMP/draw.rc"
+}
+
+# d_ids -- the drawn ids in draw order, space separated. d_sorted -- same, sorted.
+d_ids() { sed 's|.*/||; s|\.q$||' "$TMP/draw.out" | tr '\n' ' ' | sed 's/ $//'; }
+d_sorted() { sed 's|.*/||; s|\.q$||' "$TMP/draw.out" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'; }
+d_rc() { tr -d '\n' <"$TMP/draw.rc"; }
+d_has_err() { grep -Fxq -- "$1" "$TMP/draw.err" && echo yes || echo no; }
+d_count() { wc -l <"$TMP/draw.out" | tr -d ' '; }
+
+test_draw_same_seed_same_draw() {
+	local a b
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_SEED=7; a=$(d_ids)
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_SEED=7; b=$(d_ids)
+	assert_eq "draw: the same seed draws the same questions in the same order (rc 0)" \
+		"0|8|$a" "$(d_rc)|$(d_count)|$b"
+}
+
+test_draw_different_seed_differs() {
+	local a b
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_SEED=1; a=$(d_ids)
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_SEED=2; b=$(d_ids)
+	assert_eq "draw: seeds 1 and 2 give different orders" different \
+		"$([[ -n $a && $a != "$b" ]] && echo different || echo same)"
+}
+
+test_draw_count_honoured() {
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_COUNT=3
+	assert_eq "draw: --count 3 draws exactly 3 and prints no 'drew' note" \
+		"0|3|0" "$(d_rc)|$(d_count)|$(grep -c '^drew ' "$TMP/draw.err" || true)"
+}
+
+test_draw_task_cap() {
+	local one zero
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_TASK_CAP=1
+	one=$(d_count)
+	assert_eq "draw: task cap 1 keeps one of the two tasks (and all 6 mc)" \
+		"7|1" "$one|$(d_ids | tr ' ' '\n' | grep -c '^fx-t-' || true)"
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_TASK_CAP=0
+	zero=$(d_ids | tr ' ' '\n' | grep -c '^fx-t-' || true)
+	assert_eq "draw: task cap 0 draws no tasks" "6|0" "$(d_count)|$zero"
+}
+
+test_draw_mode_filter() {
+	local mode got
+	for mode in open closed; do
+		draw_capture STUB_PKGS=llwl-no-such-package EXAM_MODE=$mode
+		got=$(d_ids | tr ' ' '\n' | grep -c '^fx-w-' || true)
+		assert_eq "draw: $mode mode never returns a written question" "0|8" "$got|$(d_count)"
+	done
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_MODE=live
+	assert_eq "draw: live mode includes the written questions" \
+		"fx-mc-1 fx-mc-2 fx-mc-3 fx-mc-4 fx-mc-5 fx-mc-6 fx-t-1 fx-t-2 fx-w-1 fx-w-2" "$(d_sorted)"
+}
+
+test_draw_filters() {
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_TOPICS=beta
+	assert_eq "draw: topics filter" "fx-mc-4 fx-mc-5 fx-mc-6 fx-t-2" "$(d_sorted)"
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_TOPICS=alpha,beta EXAM_SCOPE=new
+	assert_eq "draw: scope filter (and a two-topic list)" "fx-mc-2 fx-mc-4 fx-mc-6 fx-t-2" "$(d_sorted)"
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_DIFFICULTY=3
+	assert_eq "draw: difficulty filter" "fx-mc-3 fx-mc-6 fx-t-2" "$(d_sorted)"
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_TYPES=task
+	assert_eq "draw: types filter" "fx-t-1 fx-t-2" "$(d_sorted)"
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_TYPES=mc,task EXAM_TOPICS=alpha EXAM_SCOPE=taught
+	assert_eq "draw: filters combine (and a two-type list)" "fx-mc-1 fx-mc-3 fx-t-1" "$(d_sorted)"
+}
+
+test_draw_fewer_than_count() {
+	local bad
+	draw_capture EXAM_TOPICS=beta EXAM_COUNT=5
+	assert_eq "draw: fewer than --count draws what exists and says 'drew 3 of 5 requested'" \
+		"0|3|yes" "$(d_rc)|$(d_count)|$(d_has_err 'drew 3 of 5 requested')"
+	bad=0
+	while IFS= read -r line; do [[ -f $line ]] || bad=$((bad + 1)); done <"$TMP/draw.out"
+	assert_eq "draw: stdout holds only .q paths, the stderr notes do not leak onto it" 0 "$bad"
+}
+
+test_draw_empty_pool_exit_2() {
+	draw_capture EXAM_TOPICS=nosuchtopic
+	assert_eq "draw: nothing matches -> rc 2, 'no questions match' on stderr, empty stdout" \
+		"2|yes|0" "$(d_rc)|$(d_has_err 'no questions match')|$(d_count)"
+}
+
+test_draw_unavailable_task_skipped() {
+	draw_capture
+	assert_eq "draw: a task whose package is missing is dropped and named on stderr" \
+		"fx-mc-1 fx-mc-2 fx-mc-3 fx-mc-4 fx-mc-5 fx-mc-6 fx-t-1|yes" \
+		"$(d_sorted)|$(d_has_err 'skipped (needs llwl-no-such-package): fx-t-2')"
+	draw_capture STUB_PKGS=llwl-no-such-package 
+	assert_eq "draw: with the package installed the task is drawn and nothing is skipped" \
+		"yes|no" "$([[ " $(d_ids) " == *" fx-t-2 "* ]] && echo yes || echo no)|$(d_has_err 'skipped (needs llwl-no-such-package): fx-t-2')"
+}
+
+# requires.txt: blank lines and # comments are ignored, the first MISSING
+# package is the one named, and a task is available only if all are installed.
+test_draw_requires_parsing() {
+	local bank=$TMP/requires-bank
+	cp -R "$BANK" "$bank"
+	printf '# tools\n\n  pkga  \r\n# more\npkgb\n' >"$bank/beta/fx-t-2.d/requires.txt"
+	draw_capture STUB_PKGS=pkga EXAM_BANK="$bank" EXAM_TYPES=task
+	assert_eq "draw: requires.txt skips comments and blanks and names the first missing package" \
+		"fx-t-1|yes" "$(d_sorted)|$(d_has_err 'skipped (needs pkgb): fx-t-2')"
+	draw_capture STUB_PKGS="pkga pkgb" EXAM_BANK="$bank" EXAM_TYPES=task
+	assert_eq "draw: every listed package installed -> the task is available" "fx-t-1 fx-t-2" "$(d_sorted)"
+}
+
+test_draw_live_unseen_first() {
+	local res=$TMP/results-live open_plain open_seen
+	mkdir -p "$res"
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_SEEN="fx-mc-1 fx-mc-2 fx-mc-3 fx-t-1 fx-w-1" \
+		EXAM_MODE=live EXAM_RESULTS="$res"
+	assert_eq "draw: live mode draws the five unseen questions first" \
+		"fx-mc-4 fx-mc-5 fx-mc-6 fx-t-2 fx-w-2" "$(d_ids | cut -d' ' -f1-5 | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+	assert_eq "draw: live mode then fills with the five seen ones" \
+		"fx-mc-1 fx-mc-2 fx-mc-3 fx-t-1 fx-w-1" "$(d_ids | cut -d' ' -f6-10 | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+	assert_eq "draw: seen_ids is called with the results directory" "$res" "$(cat "$TMP/stub.seen.arg")"
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_SEEN="fx-mc-1 fx-mc-2" \
+		EXAM_MODE=live EXAM_RESULTS="$res" EXAM_COUNT=8
+	assert_eq "draw: live mode with enough unseen questions never touches the seen ones" \
+		"fx-mc-3 fx-mc-4 fx-mc-5 fx-mc-6 fx-t-1 fx-t-2 fx-w-1 fx-w-2" "$(d_sorted)"
+	draw_capture STUB_PKGS=llwl-no-such-package EXAM_RESULTS="$res"
+	open_plain=$(d_ids)
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_SEEN="fx-mc-1 fx-mc-2" EXAM_RESULTS="$res"
+	open_seen=$(d_ids)
+	assert_eq "draw: outside live mode history does not change the order" "$open_plain" "$open_seen"
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_SEEN="fx-mc-1" EXAM_MODE=live EXAM_RESULTS="$TMP/no-such-dir"
+	assert_eq "draw: a missing results directory is an empty history, not an error" \
+		"0|10" "$(d_rc)|$(d_count)"
+}
+
+test_draw_missed_orders_by_count() {
+	local res=$TMP/results-missed first mid last
+	local missed='fx-mc-1\t1\nfx-mc-3\t3\nfx-mc-4\t1\nfx-mc-5\t2\nfx-mc-6\t2'
+	mkdir -p "$res"
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_MISSED="$missed" EXAM_MISSED=1 EXAM_RESULTS="$res"
+	first=$(d_ids | cut -d' ' -f1)
+	mid=$(d_ids | cut -d' ' -f2-3 | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ')
+	last=$(d_ids | cut -d' ' -f4-5 | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ')
+	assert_eq "draw --missed: most-missed first, equal counts grouped (3, then 2, then 1)" \
+		"0|5|fx-mc-3|fx-mc-5 fx-mc-6 |fx-mc-1 fx-mc-4 " "$(d_rc)|$(d_count)|$first|$mid|$last"
+	assert_eq "draw --missed: missed_ids is called with the results directory" "$res" "$(cat "$TMP/stub.missed.arg")"
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_MISSED="$missed" EXAM_MISSED=1 EXAM_RESULTS="$res" EXAM_COUNT=2
+	assert_eq "draw --missed: --count cuts from the top of the miss ranking" \
+		"2|fx-mc-3" "$(d_count)|$(d_ids | cut -d' ' -f1)"
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_MISSED="$missed" EXAM_MISSED=1 EXAM_RESULTS="$res" EXAM_TOPICS=beta
+	assert_eq "draw --missed: the other filters still apply" "fx-mc-5 fx-mc-6 fx-mc-4" \
+		"$(d_ids | sed 's/fx-mc-6 fx-mc-5/fx-mc-5 fx-mc-6/')"
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_MISSED="$missed" EXAM_MISSED=1 EXAM_RESULTS="$res" EXAM_SEED=7
+	first=$(d_ids)
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_MISSED="$missed" EXAM_MISSED=1 EXAM_RESULTS="$res" EXAM_SEED=7
+	assert_eq "draw --missed: the same seed gives the same order, ties included" "$first" "$(d_ids)"
+}
+
+test_draw_missed_empty_history() {
+	local res=$TMP/results-empty
+	mkdir -p "$res"
+	draw_capture EXAM_MISSED=1 EXAM_RESULTS="$res"
+	assert_eq "draw --missed: no misses -> rc 2 and 'nothing missed yet'" \
+		"2|yes|0" "$(d_rc)|$(d_has_err 'nothing missed yet')|$(d_count)"
+	draw_capture EXAM_MISSED=1
+	assert_eq "draw --missed: no results directory at all behaves the same" \
+		"2|yes" "$(d_rc)|$(d_has_err 'nothing missed yet')"
+}
+
+test_draw_missed_ignores_unknown_ids() {
+	local res=$TMP/results-unknown
+	mkdir -p "$res"
+	draw_capture STUB_MISSED='ghost-9\t5\nfx-mc-1\t1' EXAM_MISSED=1 EXAM_RESULTS="$res"
+	assert_eq "draw --missed: an id that is not in the bank is never drawn" \
+		"0|fx-mc-1" "$(d_rc)|$(d_ids)"
+	draw_capture STUB_MISSED='ghost-9\t5' EXAM_MISSED=1 EXAM_RESULTS="$res"
+	assert_eq "draw --missed: only unknown ids -> rc 2 'no missed questions match the filters'" \
+		"2|yes" "$(d_rc)|$(d_has_err 'no missed questions match the filters')"
+	draw_capture STUB_MISSED='fx-mc-1\t1' EXAM_MISSED=1 EXAM_RESULTS="$res" EXAM_TOPICS=beta
+	assert_eq "draw --missed: misses filtered out -> the same rc 2 and message" \
+		"2|yes" "$(d_rc)|$(d_has_err 'no missed questions match the filters')"
+}
+
+test_estimate_minutes() {
+	assert_eq "estimate_minutes: 1 per mc, 2 per written, a task's own minutes" \
+		"16|1|0" "$(estimate_minutes "$BANK/alpha/fx-mc-1.q" "$BANK/alpha/fx-t-1.q" "$BANK/beta/fx-t-2.q" "$BANK/alpha/fx-w-1.q")|$(estimate_minutes "$BANK/beta/fx-mc-4.q")|$(estimate_minutes)"
+}
+
+test_pkg_installed_false_for_nonsense() {
+	local rc=0
+	pkg_installed llwl-no-such-package || rc=$?
+	assert_eq "pkg_installed: false for a package that cannot exist" 1 "$rc"
+}
+
 test_q_field_first_colon
 test_q_field_crlf
 test_q_field_ignores_body
@@ -238,5 +471,21 @@ test_lint_empty_links
 test_lint_invalid_link
 test_lint_no_separator
 test_lint_links_use_curl_stub
+test_draw_same_seed_same_draw
+test_draw_different_seed_differs
+test_draw_count_honoured
+test_draw_task_cap
+test_draw_mode_filter
+test_draw_filters
+test_draw_fewer_than_count
+test_draw_empty_pool_exit_2
+test_draw_unavailable_task_skipped
+test_draw_requires_parsing
+test_draw_live_unseen_first
+test_draw_missed_orders_by_count
+test_draw_missed_empty_history
+test_draw_missed_ignores_unknown_ids
+test_estimate_minutes
+test_pkg_installed_false_for_nonsense
 
 if finish; then exit 0; else exit 1; fi
