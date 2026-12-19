@@ -51,9 +51,29 @@ valid_modes() {
 	'
 }
 
+# key_names KEYFILE -- the key of every "key: value" line, one per line.
+key_names() {
+	awk '
+		{ sub(/\r$/, "") }
+		{
+			i = index($0, ":")
+			if (i == 0) next
+			key = substr($0, 1, i - 1)
+			gsub(/^[ \t]+|[ \t]+$/, "", key)
+			print key
+		}
+	' "$1"
+}
+
+# lint_why Q KEY -- mc and task keys must explain the answer.
+lint_why() {
+	[[ -f $2 ]] || return 0
+	[[ -n $(key_field "$2" why) ]] || problem "$1" "missing why"
+}
+
 # lint_mc Q KEY -- the multiple-choice rules.
 lint_mc() {
-	local q=$1 key=$2 choices count letters answer letter
+	local q=$1 key=$2 choices count letters answer letter name names
 	choices=$(q_choices "$q")
 	count=0
 	letters=
@@ -70,10 +90,45 @@ lint_mc() {
 	elif ! grep -Fxq -- "$answer" <<<"$letters"; then
 		problem "$q" "answer '$answer' is not one of the choices"
 	fi
+	names=$(key_names "$key")
 	for letter in $letters; do
 		[[ $letter == "$answer" ]] && continue
-		[[ -n $(key_field "$key" "miss-$letter") ]] || problem "$q" "missing miss-$letter"
+		if ! grep -Fxq -- "miss-$letter" <<<"$names"; then
+			problem "$q" "missing miss-$letter"
+		elif [[ -z $(key_field "$key" "miss-$letter") ]]; then
+			problem "$q" "miss-$letter has no text"
+		fi
 	done
+	# A miss- line the choices cannot explain: a letter that is not a choice,
+	# or the answer letter, which has nothing to be mistaken about.
+	while IFS= read -r name; do
+		[[ $name == miss-* ]] || continue
+		letter=${name#miss-}
+		if [[ $letter == "$answer" ]]; then
+			problem "$q" "$name is for the answer letter"
+		elif ! grep -Fxq -- "$letter" <<<"$letters"; then
+			problem "$q" "$name is not a choice"
+		fi
+	done <<<"$names"
+	lint_why "$q" "$key"
+}
+
+# lint_written Q KEY -- a written key needs a model answer and follow-ups.
+lint_written() {
+	local q=$1 key=$2 items
+	[[ -f $key ]] || return 0
+	[[ -n $(key_field "$key" model) ]] || problem "$q" "written question has no model"
+	# follow-up is one line, items separated by ' | '; empty items do not count.
+	items=$(key_field "$key" follow-up | awk '
+		{
+			n = split($0, part, / [|] /)
+			for (i = 1; i <= n; i++) {
+				gsub(/^[ \t|]+|[ \t|]+$/, "", part[i])
+				if (part[i] != "") print part[i]
+			}
+		}
+	')
+	[[ -n $items ]] || problem "$q" "written question has no follow-up"
 }
 
 # lint_task Q -- the task rules: minutes, and the four scripts in the .d dir.
@@ -119,7 +174,7 @@ lint_links() {
 
 # lint_question Q -- every rule for one .q file.
 lint_question() {
-	local q=$1 id type scope difficulty modes key first
+	local q=$1 id type scope difficulty modes key first topic dir
 
 	# The same separator test q_field uses, so the two cannot disagree.
 	if [[ -z $(awk '{ sub(/\r$/, "") } /^---[ \t]*$/ { print "y"; exit }' "$q") ]]; then
@@ -141,6 +196,14 @@ lint_question() {
 		else
 			SEEN_IDS="$SEEN_IDS$id"$'\t'"$q"$'\n'
 		fi
+	fi
+
+	topic=$(q_field "$q" topic)
+	dir=$(basename "$(dirname "$q")")
+	if [[ -z $topic ]]; then
+		problem "$q" "missing topic"
+	elif [[ $topic != "$dir" ]]; then
+		problem "$q" "topic '$topic' does not match directory '$dir'"
 	fi
 
 	type=$(q_field "$q" type)
@@ -175,7 +238,11 @@ lint_question() {
 
 	case $type in
 		mc) lint_mc "$q" "$key" ;;
-		task) lint_task "$q" ;;
+		task)
+			lint_task "$q"
+			lint_why "$q" "$key"
+			;;
+		written) lint_written "$q" "$key" ;;
 	esac
 
 	lint_links "$q"

@@ -187,6 +187,39 @@ test_lint_no_separator() {
 	assert_lint "lint: no --- separator" no-separator alpha/x.q "no --- separator line"
 }
 
+test_lint_topic() {
+	assert_lint "lint: topic that is not the directory name" topic-mismatch alpha/x.q \
+		"topic 'gamma' does not match directory 'alpha'"
+	assert_lint "lint: empty topic" topic-empty alpha/x.q "missing topic"
+}
+
+test_lint_why() {
+	assert_lint "lint: mc key without why" missing-why alpha/x.q "missing why"
+	assert_lint "lint: mc key with an empty why" empty-why alpha/x.q "missing why"
+	assert_lint "lint: task key without why" task-missing-why alpha/x.q "missing why"
+}
+
+test_lint_written_key() {
+	assert_lint "lint: written key without model" written-no-model alpha/x.q "written question has no model"
+	assert_lint "lint: written key with an empty model" written-empty-model alpha/x.q \
+		"written question has no model"
+	assert_lint "lint: written key without follow-up" written-no-follow-up alpha/x.q \
+		"written question has no follow-up"
+	assert_lint "lint: written key whose follow-up has only empty items" written-empty-follow-up alpha/x.q \
+		"written question has no follow-up"
+}
+
+test_lint_orphan_miss() {
+	assert_lint "lint: miss- line for a letter that is not a choice" orphan-miss alpha/x.q \
+		"miss-e is not a choice"
+	assert_lint "lint: miss- line for the answer letter" miss-for-answer alpha/x.q \
+		"miss-a is for the answer letter"
+}
+
+test_lint_empty_miss() {
+	assert_lint "lint: miss- line with no text" empty-miss alpha/x.q "miss-c has no text"
+}
+
 # A stub stands in for curl: it logs its arguments and fails for one URL. Only
 # that link may be reported; man links are never fetched; no flag, no fetch.
 test_lint_links_use_curl_stub() {
@@ -1986,6 +2019,11 @@ test_lint_task_scripts
 test_lint_empty_links
 test_lint_invalid_link
 test_lint_no_separator
+test_lint_topic
+test_lint_why
+test_lint_written_key
+test_lint_orphan_miss
+test_lint_empty_miss
 test_lint_links_use_curl_stub
 test_draw_same_seed_same_draw
 test_draw_different_seed_differs

@@ -1,5 +1,5 @@
 id: x
-topic: alpha
+topic: beta
 type: mc
 scope: taught
 difficulty: 1
