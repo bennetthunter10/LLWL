@@ -26,6 +26,7 @@
 #   EXAM_MANIFEST   the manifest file, default $EXAM_STATE_DIR/standalone.manifest
 #   EXAM_TASK_ID    who owns the lines this shell writes and tears down
 #   EXAM_FINDMNT    the findmnt command to use, default findmnt
+#   EXAM_FAKE_EUID  test seam: the effective uid the manifest owner check expects
 #
 # Like the rest of exam/lib this runs on bash 3.2: no associative arrays, no
 # mapfile, no ${v,,}, no readlink -f.
@@ -120,6 +121,28 @@ task_mounted_at_or_below() {
 # The manifest
 # ---------------------------------------------------------------------------
 
+# task_manifest_trusted FILE -- is FILE a manifest we may believe? It must not be
+# a symlink, must be owned by whoever is running (root, in real use: the file is
+# root's, mode 600) and must not be writable by group or others. A manifest that
+# someone else could have edited is input from them, whatever the allow-lists
+# say. EXAM_FAKE_EUID stands in for the effective uid so the suite can pretend to
+# be root; it is read here and nowhere else.
+task_manifest_trusted() {
+	local m=$1 euid=${EXAM_FAKE_EUID:-$EUID}
+	if [[ -L $m ]]; then
+		_TASK_WHY="$m is a symlink"
+		return 1
+	fi
+	if [[ -z $(find "$m" -maxdepth 0 -uid "$euid" 2>/dev/null) ]]; then
+		_TASK_WHY="$m is not owned by the user running this (uid $euid)"
+		return 1
+	fi
+	if [[ -n $(find "$m" -maxdepth 0 \( -perm -020 -o -perm -002 \) 2>/dev/null) ]]; then
+		_TASK_WHY="$m is writable by group or others"
+		return 1
+	fi
+}
+
 task_manifest_file() {
 	printf '%s\n' "${EXAM_MANIFEST:-$EXAM_STATE_DIR/standalone.manifest}"
 }
@@ -155,8 +178,8 @@ task_manifest_add() {
 	esac
 	m=$(task_manifest_file)
 	dir=${m%/*}
-	if [[ -L $m ]]; then
-		warn "task_manifest_add: $m is a symlink, not writing to it"
+	if [[ -e $m || -L $m ]] && ! task_manifest_trusted "$m"; then
+		warn "task_manifest_add: not writing to the manifest -- $_TASK_WHY"
 		return 1
 	fi
 	[[ -d $dir ]] || mkdir -p -- "$dir"
@@ -191,22 +214,26 @@ _TASK_ACCOUNT_RE='^llwl-exam-[a-z0-9_-]+$'
 # The verdict on one entry, set by the _task_drop_* helpers and read by the loop.
 _TASK_WHY=""
 
-# _task_drop_path VALUE -- 0 removed or already gone, 1 refused, 2 tried and failed.
-_task_drop_path() {
-	local p mounted=0
+# _task_gate_path VALUE -- may VALUE be deleted? Sets _TASK_P to the cleaned
+# path. 0 if so (or if it does not exist, so there is nothing to delete), 1 with
+# _TASK_WHY set if not. One place for the gates every deletion passes: on the
+# allow-list, its parent not reached through a symlink, and nothing mounted at or
+# below it (a mount would have rm -rf walk another filesystem; if findmnt cannot
+# answer, the answer is no). Used for path entries and for an account's home.
+_task_gate_path() {
+	local mounted=0
+	_TASK_P=""
 	if ! task_path_allowed "$1"; then
 		_TASK_WHY="not under ${EXAM_STATE_DIR%/}/ and not named llwl-exam-*, or not a clean absolute path"
 		return 1
 	fi
-	p=$(_task_clean_abs "$1")
-	[[ -e $p || -L $p ]] || return 0
-	if ! task_parent_is_real "$p"; then
+	_TASK_P=$(_task_clean_abs "$1")
+	[[ -e $_TASK_P || -L $_TASK_P ]] || return 0
+	if ! task_parent_is_real "$_TASK_P"; then
 		_TASK_WHY="its parent directory is reached through a symlink"
 		return 1
 	fi
-	# Never delete through a mount. A mount at or under the path would be walked
-	# by rm -rf and its contents deleted from the other filesystem.
-	task_mounted_at_or_below "$p" || mounted=$?
+	task_mounted_at_or_below "$_TASK_P" || mounted=$?
 	case $mounted in
 	0)
 		_TASK_WHY="a filesystem is mounted at or below it"
@@ -217,9 +244,15 @@ _task_drop_path() {
 		return 1
 		;;
 	esac
-	info "removing $p"
-	rm -rf -- "$p" || true
-	if [[ -e $p || -L $p ]]; then
+}
+
+# _task_drop_path VALUE -- 0 removed or already gone, 1 refused, 2 tried and failed.
+_task_drop_path() {
+	_task_gate_path "$1" || return 1
+	[[ -e $_TASK_P || -L $_TASK_P ]] || return 0
+	info "removing $_TASK_P"
+	rm -rf -- "$_TASK_P" || true
+	if [[ -e $_TASK_P || -L $_TASK_P ]]; then
 		_TASK_WHY="it is still there after rm -rf"
 		return 2
 	fi
@@ -246,17 +279,17 @@ _task_drop_unit() {
 # symlink and has nothing mounted in it; otherwise the account goes and the
 # directory stays.
 _task_drop_user() {
-	local home keep=1 mounted=0
+	local home keep=1
 	if ! [[ $1 =~ $_TASK_ACCOUNT_RE ]]; then
 		_TASK_WHY="not an account named llwl-exam-*"
 		return 1
 	fi
 	getent passwd "$1" >/dev/null 2>&1 || return 0
 	home=$(getent passwd "$1" | cut -d: -f6)
-	if task_path_allowed "$home" && [[ ! -L $home ]]; then
-		task_mounted_at_or_below "$home" || mounted=$?
-		if ((mounted == 1)); then keep=0; fi
-	fi
+	# The home goes through the gates a path entry does, on the cleaned path
+	# (a trailing slash would hide a symlink or a mount from the tests), and
+	# must not be a symlink itself. Anything else keeps it.
+	if _task_gate_path "$home" && [[ ! -L $_TASK_P ]]; then keep=0; fi
 	info "deleting user $1"
 	if ((keep)); then
 		if [[ -n $home && $home != /nonexistent ]]; then
@@ -298,7 +331,11 @@ task_teardown_standard() {
 	local refused=0 failed=0
 	local lines=() gone=()
 	m=$(task_manifest_file)
-	if [[ -f $m && ! -L $m ]]; then
+	if [[ -e $m || -L $m ]] && ! task_manifest_trusted "$m"; then
+		warn "$id: refusing to act on the manifest -- $_TASK_WHY. Nothing was removed."
+		return 1
+	fi
+	if [[ -f $m ]]; then
 		while IFS= read -r line || [[ -n $line ]]; do
 			lines[${#lines[@]}]=$line
 		done <"$m"

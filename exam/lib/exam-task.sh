@@ -64,6 +64,13 @@ task_session_start() {
 		return 1
 	fi
 	manifest=$EXAM_STATE_DIR/session-$$.manifest
+	# A session manifest that is already there (same pid, an earlier run) is only
+	# reused if it is ours to trust. Checked as the user that will write it.
+	if ! _task_priv bash -c 'source "$1"; [[ ! -e $2 && ! -L $2 ]] || task_manifest_trusted "$2"' \
+		_ "$EXAM_TASK_LIB_DIR/task-common.sh" "$manifest"; then
+		warn "not using the existing $manifest: it is not trusted (a symlink, someone else's, or writable by others)."
+		return 1
+	fi
 	if ! _task_priv mkdir -p -- "$EXAM_STATE_DIR" ||
 		! _task_priv bash -c 'umask 077; : >>"$1"' _ "$manifest" ||
 		! _task_priv chmod 600 "$manifest"; then

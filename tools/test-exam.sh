@@ -1562,6 +1562,99 @@ test_teardown_standard_user_home_gate() {
 		"userdel --remove -- llwl-exam-u1" "$(tt_log)"
 }
 
+# The home directory goes through the same gates as a path entry: cleaned of
+# trailing slashes, not a symlink, parent resolves to itself, nothing mounted at
+# or below it. Any failure keeps the home (the account goes without --remove).
+test_teardown_standard_user_home_gate_symlinks_and_slashes() {
+	local s
+	tt_new
+	s=$TT/state
+	mkdir -p "$TT/outside/h" "$s/real"
+	ln -s "$TT/outside/h" "$s/hl"
+	tt_write_mf "t1 user llwl-exam-u1"
+	printf 'llwl-exam-u1:x:900:900::%s:/bin/sh\n' "$s/hl" >"$TT/db/passwd"
+	tt_teardown t1
+	assert_eq "home is a symlink: the account goes, --remove is not used" \
+		"userdel -- llwl-exam-u1" "$(tt_log)"
+	printf 'llwl-exam-u1:x:900:900::%s:/bin/sh\n' "$s/hl/" >"$TT/db/passwd"
+	: >"$TT/log"
+	tt_write_mf "t1 user llwl-exam-u1"
+	tt_teardown t1
+	assert_eq "home is a symlink written with a trailing slash: still not removed" \
+		"userdel -- llwl-exam-u1" "$(tt_log)"
+	mkdir -p "$s/h/sub"
+	printf '%s\n' "$s/h/sub" >"$TT/mounts"
+	printf 'llwl-exam-u1:x:900:900::%s:/bin/sh\n' "$s/h/" >"$TT/db/passwd"
+	: >"$TT/log"
+	tt_write_mf "t1 user llwl-exam-u1"
+	tt_teardown t1 STUB_MOUNTS="$TT/mounts"
+	assert_eq "home with a trailing slash and a mount beneath it: --remove is not used" \
+		"userdel -- llwl-exam-u1" "$(tt_log)"
+	ln -s "$TT/outside" "$s/dirlink"
+	printf 'llwl-exam-u1:x:900:900::%s:/bin/sh\n' "$s/dirlink/h" >"$TT/db/passwd"
+	: >"$TT/log"
+	tt_write_mf "t1 user llwl-exam-u1"
+	tt_teardown t1
+	assert_eq "home behind a symlinked parent that leaves the state dir: --remove is not used" \
+		"userdel -- llwl-exam-u1|yes" "$(tt_log)|$(tt_exists "$TT/outside/h")"
+}
+
+# The manifest is root's file: when it is not ours, or anyone else can write to
+# it, it is not believed. EXAM_FAKE_EUID stands in for the effective uid, so
+# "running as root" can be tested by an ordinary user: the manifest below is
+# owned by the test user, so to a pretend root it belongs to someone else.
+test_manifest_ownership_and_mode_checked() {
+	local s
+	tt_new
+	s=$TT/state
+	mkdir -p "$s/a"
+	tt_write_mf "t1 path $s/a"
+	chmod 600 "$s/session.manifest"
+	tt_teardown t1 EXAM_FAKE_EUID=0
+	assert_eq "as root, a manifest owned by someone else: refused, rc 1, nothing acted on, manifest unchanged" \
+		"1|yes|yes|t1 path $s/a" \
+		"$(tt_rc)|$(tt_exists "$s/a")|$(tt_err_has 'not owned by')|$(tt_mf)"
+	mkdir -p "$s/a"
+	tt_write_mf "t1 path $s/a"
+	chmod 660 "$s/session.manifest"
+	tt_teardown t1
+	assert_eq "a group-writable manifest: refused, nothing acted on" \
+		"1|yes|yes" "$(tt_rc)|$(tt_exists "$s/a")|$(tt_err_has 'writable by')"
+	tt_write_mf "t1 path $s/a"
+	chmod 602 "$s/session.manifest"
+	tt_teardown t1
+	assert_eq "an other-writable manifest: refused" "1|yes" "$(tt_rc)|$(tt_exists "$s/a")"
+	tt_write_mf "t1 path $s/a"
+	chmod 600 "$s/session.manifest"
+	tt_teardown t1
+	assert_eq "our own mode-600 manifest is processed" "0|no" "$(tt_rc)|$(tt_exists "$s/a")"
+	tt_write_mf "t1 note x"
+	chmod 600 "$s/session.manifest"
+	tt_eval $'task_manifest_add note y' EXAM_FAKE_EUID=0
+	assert_eq "task_manifest_add: will not append to a manifest it does not own" \
+		"1|t1 note x" "$(tt_rc)|$(tt_mf)"
+	rm "$s/session.manifest"
+	: >"$TT/real.manifest"
+	ln -s "$TT/real.manifest" "$s/session.manifest"
+	tt_eval $'task_manifest_add note y'
+	assert_eq "task_manifest_add: will not write through a symlinked manifest" \
+		"1|0" "$(tt_rc)|$(wc -c <"$TT/real.manifest" | tr -d ' ')"
+}
+
+test_session_start_refuses_untrusted_existing_manifest() {
+	local s
+	tt_new
+	s=$TT/state
+	tt_eval $'mkdir -p "$EXAM_STATE_DIR"; ln -s "$TT_LOG" "$EXAM_STATE_DIR/session-$$.manifest"; rc=0; task_session_start || rc=$?; echo "rc=$rc"'
+	assert_eq "session start: a pre-existing symlink as the session manifest is refused, and left alone" \
+		"rc=1|yes|yes" "$(grep '^rc=' "$TT/stdout")|$(tt_err_has 'not trusted')|$([[ -L $(ls "$s"/session-*.manifest) ]] && echo yes || echo no)"
+	tt_new
+	s=$TT/state
+	tt_eval $'mkdir -p "$EXAM_STATE_DIR"; : >"$EXAM_STATE_DIR/session-$$.manifest"; rc=0; task_session_start || rc=$?; echo "rc=$rc"' EXAM_FAKE_EUID=0
+	assert_eq "session start: a pre-existing manifest owned by someone else is refused" \
+		"rc=1|yes" "$(grep '^rc=' "$TT/stdout")|$(tt_err_has 'not trusted')"
+}
+
 test_teardown_standard_cleans_up_when_empty() {
 	local s
 	tt_new
@@ -1721,7 +1814,7 @@ test_task_run_privilege_only_for_setup_and_teardown() {
 	printf '\n' >"$TT/in"
 	tt_eval "$TT_RUN_A; task_session_end" RUN_PRIV="$TSTUB/fakepriv"
 	assert_eq "RUN_PRIV prefixes setup, teardown and the manifest work, but never check.sh" \
-		"2|2|0" \
+		"2|3|0" \
 		"$(grep -c 'priv env .* bash .*/setup.sh\|priv env .* bash .*/teardown.sh' "$TT/log" || true)|$(grep -c '^priv mkdir\|^priv bash -c' "$TT/log" || true)|$(grep -c '^priv.*check.sh' "$TT/log" || true)"
 }
 
@@ -1929,5 +2022,8 @@ test_task_run_privilege_only_for_setup_and_teardown
 test_session_end_reverse_twice_and_failed_setup
 test_run_closed_mode_exports_task_quiet
 test_run_sigint_while_check_is_running
+test_teardown_standard_user_home_gate_symlinks_and_slashes
+test_manifest_ownership_and_mode_checked
+test_session_start_refuses_untrusted_existing_manifest
 
 if finish; then exit 0; else exit 1; fi
