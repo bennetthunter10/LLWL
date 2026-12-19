@@ -559,29 +559,32 @@ review_main() {
 # The end of a run
 # ---------------------------------------------------------------------------
 
+# md_list_rows TSV RESULT... -- one "- qid (topic): first line of the prompt"
+# bullet for each row of the TSV whose result is one of the RESULTs. Ids that
+# are not in the bank are left out.
+md_list_rows() {
+	local tsv=$1 qid result q first
+	shift
+	while IFS=$'\t' read -r qid _ _ result _; do
+		case " $* " in *" $result "*) ;; *) continue ;; esac
+		q=$(find_q "$qid")
+		[[ -n $q ]] || continue
+		first=$(q_text "$q" | sed -n 1p)
+		printf -- '- %s (%s): %s\n' "$qid" "$(q_field "$q" topic)" "$first"
+	done <"$tsv"
+}
+
 # write_md -- the summary beside the TSV, for the notes folder.
 write_md() {
-	local md=${TSV%.tsv}.md qid result q first
+	local md=${TSV%.tsv}.md
 	{
 		printf '# Exam results — %s, seed %s, %s\n\n' "$MODE" "$SEED" "$(date -u +%Y-%m-%d)"
 		printf '```\n'
 		report_summary "$TSV" "$EXAM_BANK"
 		printf '```\n\n## Questions missed\n\n'
-		while IFS=$'\t' read -r qid _ _ result _; do
-			case $result in wrong | unanswered) ;; *) continue ;; esac
-			q=$(find_q "$qid")
-			[[ -n $q ]] || continue
-			first=$(q_text "$q" | sed -n 1p)
-			printf -- '- %s (%s): %s\n' "$qid" "$(q_field "$q" topic)" "$first"
-		done <"$TSV"
+		md_list_rows "$TSV" wrong unanswered
 		printf '\n## To discuss\n\n'
-		while IFS=$'\t' read -r qid _ _ result _; do
-			[[ $result == asked-discuss ]] || continue
-			q=$(find_q "$qid")
-			[[ -n $q ]] || continue
-			first=$(q_text "$q" | sed -n 1p)
-			printf -- '- %s (%s): %s\n' "$qid" "$(q_field "$q" topic)" "$first"
-		done <"$TSV"
+		md_list_rows "$TSV" asked-discuss
 	} >"$md"
 }
 

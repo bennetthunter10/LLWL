@@ -907,6 +907,37 @@ test_run_writes_md_summary() {
 		"$(sed -n 1p "$md")|$(grep '^- fx-mc-2' "$md")"
 }
 
+# write_md is called directly on a hand-made TSV: a wrong, an unanswered, a right
+# and an asked-discuss row, an asked-pass row, a skipped row and an id that is
+# not in the bank. Only wrong/unanswered are "missed" and only asked-discuss is
+# "to discuss"; ghost ids vanish from both lists.
+test_md_missed_and_discuss_lists() {
+	local f md
+	f=$(results_path "$TMP/md-lists" open 4)
+	result_append "$f" fx-mc-5 mc taught wrong 3 a
+	result_append "$f" fx-mc-6 mc new unanswered - -
+	result_append "$f" fx-mc-4 mc new correct 2 a
+	result_append "$f" fx-t-1 task taught skipped - -
+	result_append "$f" fx-w-1 written taught asked-discuss - -
+	result_append "$f" fx-w-2 written new asked-pass - -
+	result_append "$f" ghost-1 mc taught wrong 3 a
+	result_append "$f" ghost-2 written new asked-discuss - -
+	md=${f%.tsv}.md
+	(
+		# shellcheck source=../exam/exam.sh
+		source "$EXAMSH"
+		TSV=$f MODE=open SEED=4 EXAM_BANK=$BANK
+		write_md
+	)
+	assert_eq "md: the missed list holds the wrong and unanswered rows, in file order" \
+		"- fx-mc-5 (beta): Which command shows which process listens on TCP port 22?|- fx-mc-6 (beta): A client can ping an NFS server but the mount is refused. Most likely cause?" \
+		"$(sed -n '/^## Questions missed/,/^## To discuss/p' "$md" | grep '^- ' | tr '\n' '|' | sed 's/|$//')"
+	assert_eq "md: the to-discuss list holds only the asked-discuss row" \
+		"- fx-w-1 (alpha): Explain the difference between a user and a group, in your own words." \
+		"$(sed -n '/^## To discuss/,$p' "$md" | grep '^- ')"
+	assert_eq "md: ids that are not in the bank appear nowhere" 0 "$(grep -c ghost "$md" || true)"
+}
+
 test_run_uppercase_answer() {
 	run_exam $'  3 \n  B  \n' --topics beta --scope taught --type mc --seed 1
 	assert_eq "an upper-case answer with spaces around it is accepted as b" \
@@ -1240,6 +1271,7 @@ test_run_live_task_pass_fail_and_pause
 test_run_live_written_verdict
 test_run_confidence_then_answer_recorded
 test_run_writes_md_summary
+test_md_missed_and_discuss_lists
 test_run_uppercase_answer
 test_run_bad_input_reprompts_then_unanswered
 test_run_eof_records_remaining_unanswered
