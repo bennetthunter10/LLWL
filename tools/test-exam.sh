@@ -216,8 +216,9 @@ STUB
 # ---------------------------------------------------------------------------
 # draw_questions, pkg_installed, estimate_minutes
 #
-# Every draw runs in a subshell, so errexit is live inside draw_questions the
-# way it is in the real runner and nothing a test sets leaks out. The three
+# Every draw runs in a subshell that starts with set -euo pipefail, the way the
+# real runner does, so a command that fails inside draw_questions aborts it
+# here as it would there; nothing a test sets leaks out. The three
 # functions draw_questions calls out to are stubbed inside that subshell, never
 # at file scope, so the real seen_ids and missed_ids (and their tests) are
 # untouched. The stubs read their data from variables the test passes:
@@ -225,6 +226,7 @@ STUB
 #   STUB_PKGS    space-separated packages that count as installed
 #   STUB_SEEN    space-separated question ids that are already in the history
 #   STUB_MISSED  printf %b text of "id<TAB>count" lines
+#   STUB_SEEN_RC, STUB_MISSED_RC  exit status the history stub returns (default 0)
 #
 # The history stubs log the directory they were given to $TMP/stub.seen.arg
 # and $TMP/stub.missed.arg. draw_capture leaves the result in
@@ -236,8 +238,9 @@ draw_capture() {
 	local rc=0 assignment
 	set +e
 	(
+		set -euo pipefail
 		unset EXAM_RESULTS EXAM_TOPICS EXAM_SCOPE EXAM_DIFFICULTY EXAM_TYPES EXAM_MISSED
-		unset STUB_PKGS STUB_SEEN STUB_MISSED
+		unset STUB_PKGS STUB_SEEN STUB_MISSED STUB_SEEN_RC STUB_MISSED_RC
 		export EXAM_BANK=$BANK EXAM_MODE=open EXAM_COUNT=25 EXAM_TASK_CAP=4 EXAM_SEED=1
 		for assignment in "$@"; do
 			printf -v "${assignment%%=*}" '%s' "${assignment#*=}"
@@ -247,10 +250,12 @@ draw_capture() {
 		seen_ids() {
 			printf '%s\n' "$1" >"$TMP/stub.seen.arg"
 			tr ' ' '\n' <<<"${STUB_SEEN-}"
+			return "${STUB_SEEN_RC-0}"
 		}
 		missed_ids() {
 			printf '%s\n' "$1" >"$TMP/stub.missed.arg"
 			if [[ -n ${STUB_MISSED-} ]]; then printf '%b\n' "$STUB_MISSED"; fi
+			return "${STUB_MISSED_RC-0}"
 		}
 		draw_questions
 	) >"$TMP/draw.out" 2>"$TMP/draw.err"
@@ -435,6 +440,19 @@ test_draw_missed_ignores_unknown_ids() {
 		"2|yes" "$(d_rc)|$(d_has_err 'no missed questions match the filters')"
 }
 
+# A history helper that exits non-zero (a grep with no match on an empty
+# history, say) must not abort the draw under errexit.
+test_draw_history_helper_nonzero() {
+	local res=$TMP/results-rc
+	mkdir -p "$res"
+	draw_capture STUB_MISSED_RC=1 EXAM_MISSED=1 EXAM_RESULTS="$res"
+	assert_eq "draw --missed: missed_ids failing with no output -> rc 2 and 'nothing missed yet'" \
+		"2|yes" "$(d_rc)|$(d_has_err 'nothing missed yet')"
+	draw_capture STUB_PKGS=llwl-no-such-package STUB_SEEN_RC=1 EXAM_MODE=live EXAM_RESULTS="$res"
+	assert_eq "draw: seen_ids failing with no output is an empty history for a live draw" \
+		"0|10" "$(d_rc)|$(d_count)"
+}
+
 test_estimate_minutes() {
 	assert_eq "estimate_minutes: 1 per mc, 2 per written, a task's own minutes" \
 		"16|1|0" "$(estimate_minutes "$BANK/alpha/fx-mc-1.q" "$BANK/alpha/fx-t-1.q" "$BANK/beta/fx-t-2.q" "$BANK/alpha/fx-w-1.q")|$(estimate_minutes "$BANK/beta/fx-mc-4.q")|$(estimate_minutes)"
@@ -485,6 +503,7 @@ test_draw_live_unseen_first
 test_draw_missed_orders_by_count
 test_draw_missed_empty_history
 test_draw_missed_ignores_unknown_ids
+test_draw_history_helper_nonzero
 test_estimate_minutes
 test_pkg_installed_false_for_nonsense
 

@@ -120,6 +120,9 @@ bank_questions() {
 # note on stderr. It returns 2, with a message, when nothing matches. It uses
 # return, not exit, so a caller or a test can run it in the same shell.
 #
+# The history helpers may exit non-zero on an empty history (a grep with no
+# match); that is an empty history, so their status is ignored.
+#
 # Task 4 supplies seen_ids RESULTSDIR (one question id per line) and
 # missed_ids RESULTSDIR (id<TAB>miss count per line); they are only called
 # when the results directory exists.
@@ -215,12 +218,12 @@ draw_questions() {
 			fi
 		fi
 		pool+=$file$'\n'
-	done <<<"$(bank_questions "$EXAM_BANK")"
+	done <<<"$(bank_questions "$EXAM_BANK" || true)"
 
 	if [[ ${EXAM_MISSED:-} == 1 ]]; then
 		local missed="" ranked="" qid count
 		if [[ $results_ok == yes ]]; then
-			missed=$(missed_ids "$EXAM_RESULTS")
+			missed=$(missed_ids "$EXAM_RESULTS") || true
 		fi
 		if [[ -z $missed ]]; then
 			echo "nothing missed yet" >&2
@@ -255,7 +258,7 @@ draw_questions() {
 			# Unseen first; the seen ones only fill what is left.
 			local seen_list="" unseen="" seenpool=""
 			if [[ $results_ok == yes ]]; then
-				seen_list=$(seen_ids "$EXAM_RESULTS")
+				seen_list=$(seen_ids "$EXAM_RESULTS") || true
 			fi
 			while IFS= read -r file; do
 				[[ -n $file ]] || continue
