@@ -2689,10 +2689,11 @@ test_net02_nfs_active_units() {
 		'rpc-data.mount loaded active mounted /rpc/data' \
 		'proc-fs-nfsd.mount loaded active mounted NFSD configuration filesystem' \
 		'var-lib-nfs-rpc_pipefs.mount loaded active mounted RPC Pipe File System' \
+		'run-rpc_pipefs.mount loaded active mounted RPC Pipe File System' \
 		'nfs-client.target loaded active active NFS client services' >"$TT/units"
 	T_CODE='nfs_active_units' tt_net
 	assert_eq "nfs_active_units: services and sockets, and only the two NFS mounts by name (never nfs-home.mount)" \
-		"0|nfs-server.service|rpcbind.socket|proc-fs-nfsd.mount|var-lib-nfs-rpc_pipefs.mount" \
+		"0|nfs-server.service|rpcbind.socket|proc-fs-nfsd.mount|var-lib-nfs-rpc_pipefs.mount|run-rpc_pipefs.mount" \
 		"$(tt_rc)|$(tr '\n' '|' <"$TT/stdout" | sed 's/|$//')"
 	T_CODE=$'rc=0; out=$(nfs_active_units) || rc=$?; echo "rc=$rc out=$out"' tt_net STUB_SC_FAIL=1
 	assert_eq "nfs_active_units: a failing systemctl is a failure, not an empty list" \

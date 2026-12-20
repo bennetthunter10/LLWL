@@ -85,20 +85,22 @@ foreign_live_exports() {
 }
 
 # nfs_active_units -- the NFS and RPC services and sockets that are active now,
-# and the two mounts the NFS server itself uses (starting nfs-server pulls in
-# more than the six everybody knows: nfsdcld, rpc-statd-notify,
-# proc-fs-nfsd.mount ...), one per line. Setup writes this down before it starts
-# anything; teardown stops what has appeared since. Mounts only by those two
-# names: a unit such as nfs-home.mount is somebody's data, never the server's.
+# and the mounts the NFS server itself uses (starting nfs-server pulls in more
+# than the six everybody knows: nfsdcld, rpc-statd-notify, proc-fs-nfsd.mount
+# ...), one per line. Setup writes this down before it starts anything; teardown
+# stops what has appeared since. Mounts only by name: proc-fs-nfsd.mount and
+# rpc_pipefs, which is run-rpc_pipefs.mount on Ubuntu 24.04 and
+# var-lib-nfs-rpc_pipefs.mount elsewhere. A unit such as nfs-home.mount is
+# somebody's data, never the server's.
 # Fails (prints nothing) when systemctl cannot list the units: an empty list
 # would read as "nothing was running" and get running services stopped later.
 nfs_active_units() {
 	local unit _rest out
 	out=$(systemctl list-units --state=active --plain --no-legend --no-pager \
-		'nfs*' 'rpc*' proc-fs-nfsd.mount var-lib-nfs-rpc_pipefs.mount 2>/dev/null) || return 1
+		'nfs*' 'rpc*' proc-fs-nfsd.mount run-rpc_pipefs.mount var-lib-nfs-rpc_pipefs.mount 2>/dev/null) || return 1
 	while read -r unit _rest; do
 		case $unit in
-		*.service | *.socket | proc-fs-nfsd.mount | var-lib-nfs-rpc_pipefs.mount) printf '%s\n' "$unit" ;;
+		*.service | *.socket | proc-fs-nfsd.mount | run-rpc_pipefs.mount | var-lib-nfs-rpc_pipefs.mount) printf '%s\n' "$unit" ;;
 		esac
 	done <<<"$out"
 	return 0
