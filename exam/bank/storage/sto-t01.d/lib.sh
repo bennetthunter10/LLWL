@@ -182,3 +182,13 @@ fstab_rewrite() {
 		return 1
 	fi
 }
+
+# fstab_has_ours FILE -- 0 if any line of FILE is one of this task's (fstab_is_ours),
+# so that a teardown does not rewrite a file with nothing to take out of it.
+fstab_has_ours() {
+	local line
+	while IFS= read -r line || [[ -n $line ]]; do
+		if fstab_is_ours "$line"; then return 0; fi
+	done <"$1"
+	return 1
+}

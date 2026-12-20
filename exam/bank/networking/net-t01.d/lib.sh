@@ -30,9 +30,13 @@ listener_pids() {
 
 # in_unit PID UNIT -- is PID in UNIT's control group? Asked of the kernel's own
 # record (/proc/PID/cgroup), which says which unit really started the process,
-# whatever its command line looks like.
+# whatever its command line looks like. The unit name must be a whole path
+# component: "/llwl-exam-web.service" at the end of the line or followed by a
+# slash (a unit's own cgroup, or one below it), not a longer name that merely
+# starts with it. Its dots are escaped for the regex.
 in_unit() {
-	grep -Fq -- "/$2" "/proc/$1/cgroup" 2>/dev/null
+	local name=${2//./\\.}
+	grep -Eq -- "/$name(/|\$)" "/proc/$1/cgroup" 2>/dev/null
 }
 
 # web_script_unchanged -- is the web server's script the one setup wrote?

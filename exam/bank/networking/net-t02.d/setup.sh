@@ -16,13 +16,16 @@
 # solved task the clients the earlier fix exported the share to are removed from
 # the table the same way, one by one, and only for this path.
 #
-# nfs-kernel-server is a package, and its services belong to the machine. If any
-# of them is not running they are started here, and the state they had is written
-# in the manifest BEFORE they are started so that teardown puts it back; none is
-# ever enabled or disabled. /etc/exports.d may not exist: if setup makes it, it
-# says so in the manifest, and teardown only ever rmdirs it. Everything is
-# recorded before it is created. Idempotent, and it refuses to touch anything it
-# did not make.
+# nfs-kernel-server is a package, and its services belong to the machine. The
+# NFS units that are active are written in the manifest BEFORE anything is
+# started, so that teardown stops whatever has appeared since; none is ever
+# enabled or disabled. Starting a stopped server runs "exportfs -r", which
+# exports every live line of every exports file, so with the server stopped
+# setup refuses (leaving nothing behind) when any other file holds one.
+# /etc/exports.d may not exist: if setup makes it, it says so in the manifest,
+# and teardown only ever rmdirs it. Everything is recorded before it is created,
+# and nothing at all until the last refusal is behind it. Idempotent, and it
+# refuses to touch anything it did not make.
 
 set -euo pipefail
 
@@ -34,7 +37,8 @@ source "$HERE/lib.sh"
 
 WRONG=192.0.2.0/24
 DIR_NOTE=exports-dir-created=yes
-SERVICES=(rpcbind.socket rpcbind.service nfs-mountd.service nfs-idmapd.service rpc-statd.service nfs-server.service)
+SNAPSHOT_NOTE=nfs-snapshot=taken
+UNIT_NOTE=nfs-was-active=
 
 need_linux
 need_root
@@ -44,22 +48,13 @@ need_cmd mount.nfs
 need_cmd timeout
 
 # ---------------------------------------------------------------------------
-# What here is already somebody else's? Decided before anything is created.
+# What here is already somebody else's? Decided before anything is recorded or
+# created, so that a refusal leaves no trace: nothing goes in the manifest until
+# every refusal is behind us.
 # ---------------------------------------------------------------------------
 
-for p in "$SHARE" "$EXPORT_FILE" "$MNT"; do
-	if [[ -e $p || -L $p ]] && ! task_manifest_has path "$p"; then
-		die "$p already exists and this task did not create it. Move it aside, then start the task again."
-	fi
-done
-for p in "$SHARE" "$MNT"; do
-	if [[ -L $p ]] || { [[ -e $p ]] && [[ ! -d $p ]]; }; then
-		die "$p is not a plain directory. Move it aside, then start the task again."
-	fi
-done
-if [[ -e $EXPORTS_DIR || -L $EXPORTS_DIR ]] && { [[ -L $EXPORTS_DIR ]] || [[ ! -d $EXPORTS_DIR ]]; }; then
-	die "$EXPORTS_DIR exists and is not a plain directory. Move it aside, then start the task again."
-fi
+task_refuse_unowned "$SHARE" "$EXPORT_FILE" "$MNT" "$EXPORTS_NEW"
+task_refuse_nondir "$SHARE" "$MNT" "$EXPORTS_DIR"
 # Nothing else may already offer this path: another drop-in or /etc/exports, or
 # the kernel's table (when this task has not been here before, whatever exports
 # the path is somebody's).
@@ -67,11 +62,13 @@ fi
 # moving the export into /etc/exports: it names this task's private path, so it
 # is removed; with no record of an earlier run it is somebody else's.
 while IFS= read -r f; do
-	if task_manifest_has path "$SHARE" && strip_share_lines "$f"; then
-		info "removed the line for $SHARE from $f"
-	else
-		die "$f already exports $SHARE and this task did not write it. Remove that line, then start the task again."
+	if task_manifest_has path "$SHARE" && task_manifest_has path "$EXPORTS_NEW"; then
+		if strip_share_lines "$f"; then
+			info "removed the line for $SHARE from $f"
+			continue
+		fi
 	fi
+	die "$f already exports $SHARE and this task did not write it. Remove that line, then start the task again."
 done < <(foreign_config_files)
 if ! task_manifest_has path "$SHARE" && [[ -n $(export_entries) ]]; then
 	die "$SHARE is already in the kernel's export table and this task did not put it there."
@@ -82,24 +79,19 @@ fi
 if ! task_manifest_has path "$MNT" && [[ -n $(nfs_mounts_of_share) ]]; then
 	die "$SHARE is already mounted from this machine and this task did not mount it."
 fi
-
-# ---------------------------------------------------------------------------
-# The state of the NFS services, written down before the first is started.
-# ---------------------------------------------------------------------------
-
-for svc in "${SERVICES[@]}"; do
-	if systemctl is-active --quiet -- "$svc" 2>/dev/null; then was=yes; else was=no; fi
-	# Only the first run's answer counts: a re-plant finds the services running
-	# because the task started them.
-	if ! task_note_get "service-was-active:$svc=" >/dev/null; then
-		task_manifest_add note "service-was-active:$svc=$was"
+# Starting a stopped NFS server runs "exportfs -r", which exports every live line
+# of every exports file, and stopping it again runs "exportfs -au". So with the
+# server stopped, anything an administrator has configured would be exported by
+# this task and then left behind (or taken away). The task cannot run here.
+if ! task_manifest_has note "$SNAPSHOT_NOTE" && ! systemctl is-active --quiet -- nfs-server.service 2>/dev/null; then
+	live=$(foreign_live_exports)
+	if [[ -n $live ]]; then
+		die "the NFS server is not running and the exports files already hold live exports (${live%%$'\n'*} ...); starting the server would export them. The task cannot run here."
 	fi
-done
-# The export table has to be empty of anyone else's before this task may start a
-# server that was off: stopping it again runs "exportfs -au".
-if [[ $(task_note_get "service-was-active:nfs-server.service=") == no ]]; then
-	other=$(exportfs -s 2>/dev/null | grep -Fv "$SHARE" || true)
-	[[ -z $other ]] || die "the NFS server is not running but the kernel already holds exports ($other); the task cannot start it and put it back safely."
+	table=$(exportfs -s 2>/dev/null || true)
+	if [[ -n $table ]]; then
+		die "the NFS server is not running but the kernel already holds exports ($table); the task cannot start it and put it back safely."
+	fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -120,6 +112,20 @@ if task_manifest_has path "$SHARE"; then
 fi
 
 # ---------------------------------------------------------------------------
+# The NFS units that are running now, written down before the first is started.
+# Only the first run's answer counts: a re-plant finds them running because the
+# task started them. Starting nfs-server pulls in more than its obvious
+# neighbours, so the list is whatever is active, not a fixed set.
+# ---------------------------------------------------------------------------
+
+if ! task_manifest_has note "$SNAPSHOT_NOTE"; then
+	task_manifest_add note "$SNAPSHOT_NOTE"
+	while IFS= read -r unit; do
+		task_manifest_add note "$UNIT_NOTE$unit"
+	done < <(nfs_active_units)
+fi
+
+# ---------------------------------------------------------------------------
 # Record, then create. Parents before children: teardown walks the manifest
 # backwards, so the export file goes first, then the mount point and the share.
 # ---------------------------------------------------------------------------
@@ -134,6 +140,8 @@ chmod 0644 -- "$SHARE/hello.txt"
 task_claim path "$MNT"
 [[ -d $MNT ]] || mkdir -- "$MNT"
 chmod 0755 -- "$MNT"
+
+task_claim path "$EXPORTS_NEW"
 
 if [[ ! -d $EXPORTS_DIR ]]; then
 	task_claim note "$DIR_NOTE"

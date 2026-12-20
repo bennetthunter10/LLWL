@@ -27,6 +27,8 @@
 #   EXAM_TASK_ID    who owns the lines this shell writes and tears down
 #   EXAM_FINDMNT    the findmnt command to use, default findmnt
 #   EXAM_FAKE_EUID  test seam: the effective uid the manifest owner check expects
+#   EXAM_SYSTEMD_DIR  where unit files and their boot links live, default /etc/systemd/system
+#   EXAM_MOUNTINFO  test seam: the file mountinfo_rows reads, default /proc/self/mountinfo
 #
 # Like the rest of exam/lib this runs on bash 3.2: no associative arrays, no
 # mapfile, no ${v,,}, no readlink -f.
@@ -251,6 +253,77 @@ task_state_cleanup() {
 }
 
 # ---------------------------------------------------------------------------
+# What a setup may touch
+#
+# The three checks every setup makes before it creates anything, and the one
+# thing every re-plant does, in one place.
+# ---------------------------------------------------------------------------
+
+# task_refuse_unowned PATH... -- die for the first PATH that exists (or is a
+# symlink, even a dangling one) and is not on this task's manifest as a path:
+# it was there before the task, so it is somebody's, and a setup must not adopt
+# it.
+task_refuse_unowned() {
+	local p
+	for p in "$@"; do
+		if [[ -e $p || -L $p ]] && ! task_manifest_has path "$p"; then
+			die "$p already exists and this task did not create it. Move it aside, then start the task again."
+		fi
+	done
+}
+
+# task_refuse_nondir PATH... -- die for the first PATH that is a symlink or
+# exists as anything but a directory. Absent is fine.
+task_refuse_nondir() {
+	local p
+	for p in "$@"; do
+		if [[ -L $p ]] || { [[ -e $p ]] && [[ ! -d $p ]]; }; then
+			die "$p is not a plain directory. Move it aside, then start the task again."
+		fi
+	done
+}
+
+# task_replant_unit UNIT [EDIT_PATH...] -- part of a re-plant over a task that has
+# run before: stop UNIT, clear its failed state, and remove each EDIT_PATH (a
+# drop-in, a mask, a copy under /run: what an earlier fix may have put beside the
+# unit) that this task recorded, is allowed, and sits under a real directory.
+# What the task did not record is never touched.
+task_replant_unit() {
+	local unit=$1 p
+	shift
+	systemctl stop -- "$unit" 2>/dev/null || true
+	systemctl reset-failed -- "$unit" 2>/dev/null || true
+	for p in "$@"; do
+		if task_manifest_has path "$p" && task_path_allowed "$p" && task_parent_is_real "$p"; then
+			rm -rf -- "$p"
+		fi
+	done
+}
+
+# mountinfo_rows -- every mount on the machine as "ID POINT FSTYPE SOURCE", one per
+# line, oldest first, read from /proc/self/mountinfo (anyone may read it, and it
+# does not touch the network, so it cannot hang on a mount whose server has
+# gone). Each line of the file is "ID PARENT MAJ:MIN ROOT POINT OPTIONS
+# [optional fields] - FSTYPE SOURCE SUPEROPTIONS". The kernel writes a space or
+# tab in a name as \040 or \011, so each field is one word.
+mountinfo_rows() {
+	local file=${EXAM_MOUNTINFO:-/proc/self/mountinfo}
+	local line left right id _parent _majmin _root point _opts fstype source _super
+	# Said outright: whether a failed redirection ends the function under errexit
+	# depends on the bash version, and silence would read as "nothing is mounted".
+	[[ -r $file ]] || return 1
+	while IFS= read -r line || [[ -n $line ]]; do
+		[[ $line == *' - '* ]] || continue
+		left=${line%% - *}
+		right=${line#* - }
+		read -r id _parent _majmin _root point _opts <<<"$left"
+		read -r fstype source _super <<<"$right"
+		printf '%s %s %s %s\n' "$id" "$point" "$fstype" "$source"
+	done <"$file"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
 # Teardown
 # ---------------------------------------------------------------------------
 
@@ -308,6 +381,7 @@ _task_drop_path() {
 # _task_drop_unit VALUE -- 0 done, 1 refused, 2 failed. A unit that no longer
 # exists, or is already stopped, is not an error.
 _task_drop_unit() {
+	local link
 	if ! [[ $1 =~ $_TASK_UNIT_RE ]]; then
 		_TASK_WHY="not a unit named llwl-exam-*.(service|socket|timer|mount|path)"
 		return 1
@@ -324,6 +398,17 @@ _task_drop_unit() {
 			return 2
 		fi
 	fi
+	# "systemctl disable" removes the links that start a unit at boot only for a
+	# unit whose file it can still find. A learner who deleted an enabled unit's
+	# file leaves them behind, and nothing else would ever remove them. They are
+	# symlinks named exactly like this unit in a .wants/ or .requires/ directory;
+	# this unit is on the task's manifest, so they are the task's. Not only the
+	# dangling ones: a masked unit's link points at /dev/null and resolves.
+	for link in "${EXAM_SYSTEMD_DIR:-/etc/systemd/system}"/*.wants/"$1" "${EXAM_SYSTEMD_DIR:-/etc/systemd/system}"/*.requires/"$1"; do
+		[[ -L $link ]] || continue
+		info "removing the leftover link $link"
+		rm -f -- "$link"
+	done
 	# A unit that failed, or was stopped from a vanished file, stays in the unit
 	# list as "failed" until it is reset.
 	systemctl reset-failed -- "$1" >/dev/null 2>&1 || true

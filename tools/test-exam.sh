@@ -1848,6 +1848,109 @@ test_teardown_standard_stops_unit_whose_file_is_gone() {
 		"$(tt_rc)|$(tt_mf)|$(tt_err_has 'could not remove unit')|$(grep -q '^systemctl stop' "$TT/log" && echo yes || echo no)"
 }
 
+# The links that start a unit at boot are only removed by "systemctl disable" for
+# a unit whose file it can still find. The standard teardown removes the ones
+# named like a unit on the manifest itself, dangling or not (a masked unit's
+# link resolves), and no others.
+test_teardown_standard_removes_boot_links_of_its_units() {
+	local sd got
+	tt_new
+	sd=$TT/sd
+	mkdir -p "$sd/multi-user.target.wants" "$sd/sockets.target.wants" "$sd/x.requires" "$sd/other.wants"
+	ln -s "$sd/llwl-exam-a.service" "$sd/multi-user.target.wants/llwl-exam-a.service"
+	ln -s /dev/null "$sd/x.requires/llwl-exam-a.service"
+	ln -s "$sd/llwl-exam-b.service" "$sd/multi-user.target.wants/llwl-exam-b.service"
+	ln -s "$sd/llwl-exam-a.service" "$sd/other.wants/llwl-exam-a2.service"
+	: >"$sd/sockets.target.wants/llwl-exam-a.service"
+	tt_write_mf "t1 unit llwl-exam-a.service" "t2 unit llwl-exam-c.service"
+	tt_teardown t1 EXAM_SYSTEMD_DIR="$sd"
+	got="$(tt_exists "$sd/multi-user.target.wants/llwl-exam-a.service")"
+	got="$got $(tt_exists "$sd/x.requires/llwl-exam-a.service")"
+	got="$got $(tt_exists "$sd/multi-user.target.wants/llwl-exam-b.service")"
+	got="$got $(tt_exists "$sd/other.wants/llwl-exam-a2.service")"
+	got="$got $(tt_exists "$sd/sockets.target.wants/llwl-exam-a.service")"
+	assert_eq "teardown: the dangling and the /dev/null boot links of the manifest's unit go; another unit's, a lookalike name and a regular file stay" \
+		"0|no no yes yes yes" "$(tt_rc)|$got"
+	assert_eq "teardown: the unit line is dealt with, the other task's line stays" \
+		"t2 unit llwl-exam-c.service" "$(tt_mf)"
+}
+
+test_task_refuse_unowned() {
+	local d got
+	tt_new
+	d=$TT/own
+	mkdir -p "$d"
+	: >"$d/mine"
+	: >"$d/theirs"
+	ln -s "$d/nowhere" "$d/dangling"
+	tt_write_mf "t1 path $d/mine" "t2 path $d/theirs"
+	tt_eval $'task_refuse_unowned "$T_A" "$T_B"; echo fine' EXAM_TASK_ID=t1 T_A="$d/mine" T_B="$d/absent"
+	assert_eq "task_refuse_unowned: a path on this task's manifest, and one that is absent, pass" "0|fine" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_refuse_unowned "$T_A"; echo fine' EXAM_TASK_ID=t1 T_A="$d/theirs"
+	assert_eq "task_refuse_unowned: an existing path that is on only ANOTHER task's manifest is refused, with the reason" \
+		"1|yes|no" "$(tt_rc)|$(tt_err_has 'theirs already exists and this task did not create it')|$(tt_has fine)"
+	tt_eval $'task_refuse_unowned "$T_A"; echo fine' EXAM_TASK_ID=t1 T_A="$d/dangling"
+	assert_eq "task_refuse_unowned: a dangling symlink that is not ours counts as existing" \
+		"1|yes" "$(tt_rc)|$(tt_err_has 'dangling already exists')"
+	got=$(tt_eval $'task_refuse_unowned "$T_A" "$T_B"; echo fine' EXAM_TASK_ID=t1 T_A="$d/absent" T_B="$d/theirs"; tt_rc)
+	assert_eq "task_refuse_unowned: the second path is checked too" "1" "$got"
+}
+
+test_task_refuse_nondir() {
+	local d
+	tt_new
+	d=$TT/nd
+	mkdir -p "$d/dir"
+	: >"$d/file"
+	ln -s "$d/dir" "$d/link"
+	tt_eval $'task_refuse_nondir "$T_A" "$T_B"; echo fine' T_A="$d/dir" T_B="$d/absent"
+	assert_eq "task_refuse_nondir: a directory and an absent path pass" "0|fine" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_refuse_nondir "$T_A"; echo fine' T_A="$d/file"
+	assert_eq "task_refuse_nondir: a regular file is refused" "1|yes" "$(tt_rc)|$(tt_err_has 'file is not a plain directory')"
+	tt_eval $'task_refuse_nondir "$T_A"; echo fine' T_A="$d/link"
+	assert_eq "task_refuse_nondir: a symlink, even to a directory, is refused" "1|yes" "$(tt_rc)|$(tt_err_has 'link is not a plain directory')"
+}
+
+test_task_replant_unit() {
+	local d
+	tt_new
+	d=$TT/state/rp
+	mkdir -p "$d" "$TT/outside"
+	: >"$d/dropin"
+	: >"$d/unrecorded"
+	: >"$TT/outside/recorded-but-not-allowed"
+	tt_write_mf "t1 path $d/dropin" "t1 path $TT/outside/recorded-but-not-allowed"
+	tt_eval $'task_replant_unit llwl-exam-a.service "$T_A" "$T_B" "$T_C"; echo fine' EXAM_TASK_ID=t1 \
+		T_A="$d/dropin" T_B="$d/unrecorded" T_C="$TT/outside/recorded-but-not-allowed"
+	assert_eq "task_replant_unit: the unit is stopped and reset; only the recorded, allowed path is removed" \
+		"0|fine|systemctl stop -- llwl-exam-a.service|systemctl reset-failed -- llwl-exam-a.service|no yes yes" \
+		"$(tt_rc)|$(tt_out)|$(tt_log)|$(tt_exists "$d/dropin") $(tt_exists "$d/unrecorded") $(tt_exists "$TT/outside/recorded-but-not-allowed")"
+	tt_new
+	tt_eval $'task_replant_unit llwl-exam-a.service; echo fine'
+	assert_eq "task_replant_unit: with no paths it still stops and resets the unit" \
+		"0|fine|systemctl stop -- llwl-exam-a.service|systemctl reset-failed -- llwl-exam-a.service" \
+		"$(tt_rc)|$(tt_out)|$(tt_log)"
+}
+
+test_mountinfo_rows() {
+	local f
+	tt_new
+	f=$TT/mountinfo
+	cat >"$f" <<'MI'
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+35 22 0:30 / /mnt/with\040space rw,relatime - tmpfs tmpfs rw
+41 22 0:44 / /mnt/llwl-exam-nfs rw,relatime shared:9 master:2 - nfs4 127.0.0.1:/srv/llwl-exam-share rw,vers=4.2
+not a mountinfo line
+42 22 252:0 / /mnt/data rw - ext4 /dev/mapper/vg-data rw
+MI
+	tt_eval 'mountinfo_rows' EXAM_MOUNTINFO="$f"
+	assert_eq "mountinfo_rows: ID POINT FSTYPE SOURCE, optional fields skipped, a line without ' - ' ignored, a space stays escaped" \
+		"0|22 / ext4 /dev/vda1"$'\n'"35 /mnt/with\\040space tmpfs tmpfs"$'\n'"41 /mnt/llwl-exam-nfs nfs4 127.0.0.1:/srv/llwl-exam-share"$'\n'"42 /mnt/data ext4 /dev/mapper/vg-data" \
+		"$(tt_rc)|$(tt_out)"
+	tt_eval 'mountinfo_rows; echo end' EXAM_MOUNTINFO="$TT/none"
+	assert_eq "mountinfo_rows: a file that cannot be read is an error, not silent" "no" "$(tt_has end)"
+}
+
 # tt_eval_closed_stdout CODE [VAR=value ...] -- tt_eval with the case's standard
 # output going to a reader that has already gone, as when the runner is piped into
 # something that exits early. Standard error and the status are kept as usual.
@@ -2222,6 +2325,11 @@ test_teardown_standard_cleans_up_when_empty
 test_manifest_has_and_claim
 test_note_get
 test_teardown_standard_stops_unit_whose_file_is_gone
+test_teardown_standard_removes_boot_links_of_its_units
+test_task_refuse_unowned
+test_task_refuse_nondir
+test_task_replant_unit
+test_mountinfo_rows
 test_session_end_survives_a_closed_stdout
 test_session_start_creates_private_manifest
 test_task_run_status_mapping

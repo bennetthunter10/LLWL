@@ -20,11 +20,19 @@ source "$HERE/lib.sh"
 
 refuse_root
 need_linux
+need_cmd systemctl
+need_cmd findmnt
+need_cmd timeout
 if ! sudo -n true 2>/dev/null; then
 	info "This checker reads the export table and mounts the share, so it needs sudo once."
 	sudo -v || die "no sudo available"
 fi
 NFS_PRIV=(sudo -n)
+# exportfs and mount.nfs live in /usr/sbin, which a learner's own PATH may not
+# have, so they are looked for the way they are run: through sudo.
+for c in exportfs mount.nfs; do
+	sudo -n sh -c "command -v $c" >/dev/null 2>&1 || die "$c is not installed (apt install nfs-kernel-server)."
+done
 
 mounted_by_us=0
 cleanup() {
@@ -81,8 +89,9 @@ fi
 # failure rather than something to unmount.
 others=$(other_share_mounts)
 if [[ -n $others ]]; then
-	fail "the share is already mounted elsewhere ($others); unmount it before the check"
-elif mountpoint -q -- "$MNT" 2>/dev/null && ! share_mounted_on_mnt; then
+	info "(the share is also mounted at ${others//$'\n'/, }; that is left as it is)"
+fi
+if mountpoint -q -- "$MNT" 2>/dev/null && ! share_mounted_on_mnt; then
 	fail "something that is not an NFS mount of the share is mounted on $MNT"
 else
 	if share_mounted_on_mnt; then

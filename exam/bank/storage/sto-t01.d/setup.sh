@@ -45,17 +45,8 @@ need_cmd diff
 if [[ ! -f $FSTAB || -L $FSTAB ]]; then
 	die "$FSTAB is not a plain file, so this task cannot edit it safely."
 fi
-for p in "$TASKDIR" "$MNT" "$NEWFILE"; do
-	if [[ -e $p || -L $p ]] && ! task_manifest_has path "$p"; then
-		die "$p already exists and this task did not create it. Move it aside, then start the task again."
-	fi
-done
-if [[ -L $TASKDIR ]] || { [[ -e $TASKDIR ]] && [[ ! -d $TASKDIR ]]; }; then
-	die "$TASKDIR is not a plain directory. Move it aside, then start the task again."
-fi
-if [[ -L $MNT ]] || { [[ -e $MNT ]] && [[ ! -d $MNT ]]; }; then
-	die "$MNT is not a plain directory. Move it aside, then start the task again."
-fi
+task_refuse_unowned "$TASKDIR" "$MNT" "$NEWFILE"
+task_refuse_nondir "$TASKDIR" "$MNT"
 # A line of $FSTAB that this task would remove must be one it wrote: the
 # manifest says whether an earlier run did. Otherwise it is somebody's own.
 if ! task_note_get "$NOTE" >/dev/null; then
@@ -69,6 +60,12 @@ if ! task_note_get "$NOTE" >/dev/null; then
 fi
 if [[ -e /dev/disk/by-uuid/$UUID ]]; then
 	die "a disk with UUID $UUID exists on this machine, so the entry would not be for a missing disk. The task cannot run here."
+fi
+# Checked here, before anything is recorded: fstab_rewrite refuses a file whose
+# last line has no newline, and by then the manifest would already say the file
+# holds task lines.
+if [[ -s $FSTAB && -n $(tail -c 1 -- "$FSTAB") ]]; then
+	die "$FSTAB does not end with a newline, so this task cannot append to it safely. Add one, then start the task again."
 fi
 if broken=$(fstab_foreign_unparsable "$FSTAB"); then
 	die "$FSTAB has lines findmnt cannot parse (${broken//$'\n'/ | }). Fix them first: this task will not edit a file that is already broken."

@@ -16,36 +16,27 @@ MNT=/mnt/llwl-exam-data
 UNIT=llwl-exam-ingest.service
 
 # mount_info PATH -- "ID FSTYPE SOURCE" for every mount whose mount point is PATH,
-# oldest first, so the last line is what a process looking at PATH sees. From
-# /proc/self/mountinfo, which anyone may read. A line is "ID PARENT MAJ:MIN ROOT
-# POINT OPTIONS [optional fields] - FSTYPE SOURCE SUPEROPTIONS".
+# oldest first, so the last line is what a process looking at PATH sees.
 mount_info() {
-	local line left right id _parent _majmin _root point _opts fstype source _super
-	while IFS= read -r line; do
-		left=${line%% - *}
-		right=${line#* - }
-		read -r id _parent _majmin _root point _opts <<<"$left"
-		[[ $point == "$1" ]] || continue
-		read -r fstype source _super <<<"$right"
-		printf '%s %s %s\n' "$id" "$fstype" "$source"
-	done </proc/self/mountinfo
+	local id point fstype source
+	while read -r id point fstype source; do
+		[[ $point == "$1" ]] && printf '%s %s %s\n' "$id" "$fstype" "$source"
+	done < <(mountinfo_rows)
 	return 0
 }
 
 # our_mount_targets -- every place a filesystem from one of this task's logical
-# volumes is mounted, whatever the learner mounted it as. Read from
-# /proc/self/mountinfo by source name, which is how the mapper names them.
+# volumes is mounted, whatever the learner mounted it as. Matched by source name,
+# which is how the mapper names them. "VG-" followed by a dash would be another
+# group whose name starts with ours (the mapper doubles a dash inside a name), so
+# only a name that continues with something else is ours.
 our_mount_targets() {
-	local line left right _id _parent _majmin _root point _opts fstype source _super
-	while IFS= read -r line; do
-		left=${line%% - *}
-		right=${line#* - }
-		read -r _id _parent _majmin _root point _opts <<<"$left"
-		read -r fstype source _super <<<"$right"
+	local _id point _fstype source
+	while read -r _id point _fstype source; do
 		case $source in
-		/dev/mapper/"$VG"-* | /dev/"$VG"/*) printf '%s\n' "$point" ;;
+		/dev/mapper/"$VG"-[!-]* | /dev/"$VG"/*) printf '%s\n' "$point" ;;
 		esac
-	done </proc/self/mountinfo
+	done < <(mountinfo_rows)
 	return 0
 }
 
@@ -110,14 +101,14 @@ storage_release() {
 				return 1
 			fi
 		else
-			warn "a volume group named $VG exists but is not on this task's disk image ($IMG); leaving it, and leaving the image attached."
+			warn "a volume group named $VG exists, but it cannot be shown to be on this task's disk image ($IMG): the image may have been deleted or replaced, or the group may be somebody else's. Leaving it, and leaving the image attached."
 			return 1
 		fi
 	else
 		# No group. A device-mapper node left behind by one (a learner who
 		# removed the group while its volume was active) is removed by its exact
 		# name, only for names that start with this task's group name.
-		for dev in /dev/mapper/"$VG"-*; do
+		for dev in /dev/mapper/"$VG"-[!-]*; do
 			[[ -e $dev ]] || continue
 			name=${dev##*/}
 			info "removing the leftover device-mapper device $name"

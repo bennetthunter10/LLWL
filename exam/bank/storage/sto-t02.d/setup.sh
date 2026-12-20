@@ -53,16 +53,8 @@ have_lvm || die "LVM is not installed (apt install lvm2)."
 # What here is already somebody else's? Decided before anything is created.
 # ---------------------------------------------------------------------------
 
-for p in "$TASKDIR" "$MNT" "$UNIT_FILE" "${EDIT_PATHS[@]}"; do
-	if [[ -e $p || -L $p ]] && ! task_manifest_has path "$p"; then
-		die "$p already exists and this task did not create it. Move it aside, then start the task again."
-	fi
-done
-for p in "$TASKDIR" "$MNT"; do
-	if [[ -L $p ]] || { [[ -e $p ]] && [[ ! -d $p ]]; }; then
-		die "$p is not a plain directory. Move it aside, then start the task again."
-	fi
-done
+task_refuse_unowned "$TASKDIR" "$MNT" "$UNIT_FILE" "${EDIT_PATHS[@]}"
+task_refuse_nondir "$TASKDIR" "$MNT"
 fragment=$(systemctl show --property=FragmentPath --value -- "$UNIT" 2>/dev/null || true)
 if [[ -n $fragment && $fragment != "$UNIT_FILE" ]]; then
 	die "a unit called $UNIT is already defined in $fragment. Remove it, then start the task again."
@@ -78,7 +70,7 @@ case $state in
 2) die "cannot ask LVM about volume groups." ;;
 esac
 if ((state != 0)); then
-	for p in /dev/mapper/"$VG"-*; do
+	for p in /dev/mapper/"$VG"-[!-]*; do
 		[[ ! -e $p ]] || die "$p exists without a volume group $VG: a leftover device-mapper device. Remove it (dmsetup remove), then start the task again."
 	done
 fi
@@ -95,13 +87,7 @@ fi
 if task_manifest_has note "$NOTE"; then
 	storage_release || die "could not take the earlier storage apart (see above). Fix that, then start the task again."
 fi
-systemctl stop -- "$UNIT" 2>/dev/null || true
-systemctl reset-failed -- "$UNIT" 2>/dev/null || true
-for p in "${EDIT_PATHS[@]}"; do
-	if task_manifest_has path "$p" && task_path_allowed "$p" && task_parent_is_real "$p"; then
-		rm -rf -- "$p"
-	fi
-done
+task_replant_unit "$UNIT" "${EDIT_PATHS[@]}"
 
 # ---------------------------------------------------------------------------
 # Record, then create. Parents before children: teardown walks the manifest
@@ -129,7 +115,12 @@ vgcreate --yes --quiet -- "$VG" "$dev" >/dev/null
 # own wipe and zeroing keeps it from failing ("device not cleared") when udev is
 # slow to publish the new device, which it has been on a busy machine. The
 # device is waited for, then, before mkfs uses it.
-lvcreate --yes --quiet --wipesignatures n --zero n --size 64M --name "$LV" -- "$VG" >/dev/null
+# (lvcreate warns that the volume is "not zeroed"; that is the point, so only its
+# output on failure is shown.)
+if ! out=$(lvcreate --yes --quiet --wipesignatures n --zero n --size 64M --name "$LV" -- "$VG" 2>&1); then
+	printf '%s\n' "$out" >&2
+	die "could not create the logical volume $VG/$LV."
+fi
 udevadm settle --timeout=10 >/dev/null 2>&1 || true
 for _ in $(seq 1 50); do
 	[[ -b /dev/mapper/$VG-$LV ]] && break

@@ -224,12 +224,18 @@ selftest_cleanup() {
 		VM_ROOT sysctl -w "vm.swappiness=$SELFTEST_SWAPPINESS_WAS" >/dev/null 2>&1 || true
 	fi
 	VM_ROOT rm -f /etc/sysctl.d/llwl-selftest.conf >/dev/null 2>&1 || true
-	# Only the one line the fstab sabotage appended, matched whole; cat into
-	# the file rather than mv over it, so its owner and mode are untouched.
-	VM_ROOT bash -c 'if grep -qxF "# llwl-selftest leftover line" /etc/fstab; then grep -vxF "# llwl-selftest leftover line" /etc/fstab >/run/llwl-selftest-fstab.new && cat /run/llwl-selftest-fstab.new >/etc/fstab; rm -f /run/llwl-selftest-fstab.new; fi' >/dev/null 2>&1 || true
+	# Only the one line the fstab sabotage appended, matched whole. The rest of
+	# the file is rebuilt in /etc (the same filesystem, owner and mode kept by
+	# cp -p) and renamed over /etc/fstab, so the file is never half written; grep
+	# exits 1 when no line is left, which is not a failure; the temporary file
+	# goes on every path (its name begins llwl, so the leftover sweep would see
+	# one that stayed).
+	VM_ROOT bash -c 'L="# llwl-selftest leftover line"; N=/etc/llwl-selftest-fstab.new; trap "rm -f $N" EXIT; if grep -qxF "$L" /etc/fstab; then cp -p /etc/fstab "$N" && { grep -vxF "$L" /etc/fstab >"$N" || [ $? -eq 1 ]; } && mv -f "$N" /etc/fstab; fi' >/dev/null 2>&1 || true
 	VM_ROOT rmdir /mnt/llwl-selftest-dir >/dev/null 2>&1 || true
 	VM_ROOT rm -f /etc/exports.d/llwl-selftest.exports >/dev/null 2>&1 || true
-	VM_ROOT rmdir /etc/exports.d >/dev/null 2>&1 || true
+	# The directory only if a sabotage made it (it leaves a marker), and then
+	# rmdir, which refuses a directory with anything in it.
+	VM_ROOT bash -c 'if [ -e /run/llwl-selftest-made-exports.d ]; then rmdir /etc/exports.d; rm -f /run/llwl-selftest-made-exports.d; fi' >/dev/null 2>&1 || true
 	# The listener by the pid it wrote down, and only if that pid is still a
 	# python3 (a recycled pid must not be killed).
 	VM_ROOT bash -c 'if [[ -f /run/llwl-selftest-listener.pid ]]; then pid=$(cat /run/llwl-selftest-listener.pid); if [[ $(cat /proc/$pid/comm 2>/dev/null) == python3 ]]; then kill "$pid"; fi; rm -f /run/llwl-selftest-listener.pid; fi' >/dev/null 2>&1 || true
@@ -237,6 +243,13 @@ selftest_cleanup() {
 	# else in it is somebody's state and stays.
 	VM_ROOT rm -f /var/lib/llwl-exam/selftest-leak >/dev/null 2>&1 || true
 	VM_ROOT rmdir /var/lib/llwl-exam >/dev/null 2>&1 || true
+}
+
+# selftest_make_exports_dir -- make /etc/exports.d if it is not there, and leave a
+# marker saying this harness made it, so the cleanup removes only a directory it
+# made.
+selftest_make_exports_dir() {
+	VM_ROOT bash -c '[ -d /etc/exports.d ] || { mkdir /etc/exports.d && : >/run/llwl-selftest-made-exports.d; }'
 }
 
 fire_sabotage() {
@@ -326,7 +339,8 @@ fire_sabotage() {
 		# host can match it, and /srv/selftest-export is outside /srv/llwl*.
 		# exportfs is called on the one entry rather than -r or -a, to leave
 		# every other export alone.
-		VM_ROOT mkdir -p /srv/selftest-export /etc/exports.d
+		VM_ROOT mkdir -p /srv/selftest-export
+		selftest_make_exports_dir
 		VM_ROOT bash -c 'printf "/srv/selftest-export 192.0.2.0/24(ro,no_subtree_check)\n" >/etc/exports.d/selftest-export.exports'
 		VM_ROOT exportfs -o ro,no_subtree_check 192.0.2.0/24:/srv/selftest-export
 		;;
@@ -367,7 +381,7 @@ fire_sabotage() {
 		VM_ROOT mkdir -p /mnt/llwl-selftest-dir
 		;;
 	leak-exportfile)
-		VM_ROOT mkdir -p /etc/exports.d
+		selftest_make_exports_dir
 		VM_ROOT bash -c 'printf "# llwl selftest marker, exports nothing\n" >/etc/exports.d/llwl-selftest.exports'
 		;;
 	leak-listener)

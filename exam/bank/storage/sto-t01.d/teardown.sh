@@ -50,6 +50,8 @@ if [[ -n $recorded ]]; then
 		rc=1
 	elif [[ ! -e $FSTAB ]]; then
 		warn "$FSTAB does not exist; there is nothing to remove."
+	elif ! fstab_has_ours "$FSTAB"; then
+		info "$FSTAB holds none of this task's lines; nothing to remove."
 	else
 		info "removing this task's lines from $FSTAB"
 		# The copy of the file as it was just before the swap goes in the state

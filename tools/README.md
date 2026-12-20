@@ -142,12 +142,14 @@ caught:
 
 - `leak-fstab` appends a comment line to `/etc/fstab`. The `fstab` source (enforced) lists the file's
   hash and lines. It was watched blind in note mode (exit 1, `SELFTEST FAIL`) and caught once
-  promoted to `fail`. The cleanup removes only that exact line.
+  promoted to `fail`. The cleanup removes only that exact line, by rebuilding the file in `/etc`
+  (`cp -p`, then a rename over `/etc/fstab`), never by truncating it.
 - `leak-mntdir` leaves `/mnt/llwl-selftest-dir`. It went blind (exit 1) with `/mnt/llwl*` removed from
   `LEFTOVER_GLOBS`, and was caught with it.
 - `leak-exportfile` leaves a comment-only `/etc/exports.d/llwl-selftest.exports` (and the directory,
-  which the cleanup removes). It went blind with `/etc/exports.d/*llwl*` removed from
-  `LEFTOVER_GLOBS`, and was caught with it.
+  when it was absent: a marker in `/run` says the harness made it, and the cleanup removes the
+  directory only then). It went blind with `/etc/exports.d/*llwl*` removed from `LEFTOVER_GLOBS`,
+  and was caught with it.
 - `leak-listener` leaves a detached python3 listener on `127.0.0.1:18999`. The `listen` source
   (enforced) lists loopback listeners on ports 18000-18999. It was watched blind in note mode and
   caught once promoted to `fail`. The cleanup kills only the pid it wrote, and only if that is

@@ -53,14 +53,8 @@ need_cmd python3
 # What here is already somebody else's? Decided before anything is created.
 # ---------------------------------------------------------------------------
 
-for p in "$TASKDIR" "${UNIT_FILES[@]}" "${EDIT_PATHS[@]}"; do
-	if [[ -e $p || -L $p ]] && ! task_manifest_has path "$p"; then
-		die "$p already exists and this task did not create it. Move it aside, then start the task again."
-	fi
-done
-if [[ -L $TASKDIR ]] || { [[ -e $TASKDIR ]] && [[ ! -d $TASKDIR ]]; }; then
-	die "$TASKDIR is not a plain directory. Move it aside, then start the task again."
-fi
+task_refuse_unowned "$TASKDIR" "${UNIT_FILES[@]}" "${EDIT_PATHS[@]}"
+task_refuse_nondir "$TASKDIR"
 for unit in "$SQUATTER" "$WEB"; do
 	fragment=$(systemctl show --property=FragmentPath --value -- "$unit" 2>/dev/null || true)
 	if [[ -n $fragment && $fragment != "$UNIT_DIR/$unit" ]]; then
@@ -72,15 +66,8 @@ done
 # earlier fix put beside the unit files (a drop-in, a mask) goes. Only what this
 # task recorded is removed. A port held by anything else at this point is not the
 # task's squatter, and the task cannot run.
-for unit in "$WEB" "$SQUATTER"; do
-	systemctl stop -- "$unit" 2>/dev/null || true
-	systemctl reset-failed -- "$unit" 2>/dev/null || true
-done
-for p in "${EDIT_PATHS[@]}" "${UNIT_FILES[@]}"; do
-	if task_manifest_has path "$p" && task_path_allowed "$p" && task_parent_is_real "$p"; then
-		rm -rf -- "$p"
-	fi
-done
+task_replant_unit "$WEB"
+task_replant_unit "$SQUATTER" "${EDIT_PATHS[@]}" "${UNIT_FILES[@]}"
 held=$(listeners)
 if [[ -n $held ]]; then
 	die "something that is not this task is listening on port $PORT: $held. Stop it, then start the task again."
@@ -212,7 +199,10 @@ for _ in {1..40}; do
 	sleep 0.25
 done
 [[ $state == failed ]] || die "$WEB is '${state:-unknown}' after being started on a held port, not 'failed'; the task did not plant."
-# In a variable first: grep -q ends a pipeline early and pipefail then reports
-# the writer's SIGPIPE as a failure.
-log=$(journalctl --unit "$WEB" --output cat --no-pager --lines 50 2>/dev/null || true)
+# This run's failure, not an older one's: the journal is asked for the log of
+# the invocation that just failed. In a variable first: grep -q ends a pipeline
+# early and pipefail then reports the writer's SIGPIPE as a failure.
+inv=$(systemctl show --property=InvocationID --value -- "$WEB" 2>/dev/null || true)
+[[ -n $inv ]] || die "$WEB has no invocation id; the task did not plant."
+log=$(journalctl "_SYSTEMD_INVOCATION_ID=$inv" --output cat --no-pager 2>/dev/null || true)
 grep -Fq "Address already in use" <<<"$log" || die "$WEB failed, but not with 'Address already in use'; the task did not plant."

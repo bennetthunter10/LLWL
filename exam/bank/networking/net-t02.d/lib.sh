@@ -7,6 +7,10 @@
 SHARE=/srv/llwl-exam-share
 EXPORTS_DIR=/etc/exports.d
 EXPORT_FILE=$EXPORTS_DIR/llwl-exam-share.exports
+# Where /etc/exports and the other drop-ins are rebuilt when a line is taken out
+# of one (strip_share_lines). A fixed name, in the manifest, so that a teardown
+# killed half way leaves a file the next teardown knows to remove.
+EXPORTS_NEW=/etc/llwl-exam-exports.new
 MNT=/mnt/llwl-exam-nfs
 HELLO='llwl-exam-net-t02: the share is readable'
 
@@ -34,25 +38,54 @@ export_entries() {
 	done <<<"$out"
 }
 
-# config_entries -- the same, read from the files exportfs reads at boot
-# (/etc/exports and /etc/exports.d/*.exports): what would be exported after a
-# restart. A client written without options is printed with none.
-config_entries() {
+# _config_scan EXCLUDE -- every live export line of the files exportfs reads at
+# boot (/etc/exports and /etc/exports.d/*.exports) except the file EXCLUDE, as
+# "PATH CLIENT OPTIONS", one per client. A client written without options has none.
+_config_scan() {
 	local f line path spec client opts
 	for f in /etc/exports "$EXPORTS_DIR"/*.exports; do
-		[[ -r $f ]] || continue
+		[[ -r $f && $f != "${1-}" ]] || continue
 		while IFS= read -r line || [[ -n $line ]]; do
 			line=${line%%#*}
 			read -r path line <<<"$line"
-			[[ -n $path && ${path%/} == "$SHARE" ]] || continue
+			[[ -n $path ]] || continue
 			for spec in $line; do
 				client=${spec%%(*}
 				opts=""
 				[[ $spec != *'('* ]] || opts=${spec#*(}
-				printf '%s %s\n' "$client" "${opts%)}"
+				printf '%s %s %s\n' "${path%/}" "$client" "${opts%)}"
 			done
 		done <"$f"
 	done
+}
+
+# config_entries -- what would be exported for SHARE after a restart: "CLIENT
+# OPTIONS" for each client SHARE has in those files.
+config_entries() {
+	local path client opts
+	while read -r path client opts; do
+		[[ $path == "$SHARE" ]] && printf '%s %s\n' "$client" "$opts"
+	done < <(_config_scan "")
+	return 0
+}
+
+# foreign_live_exports -- every live export line in those files that is not this
+# task's own file, for any path. Starting a stopped NFS server exports all of it.
+foreign_live_exports() {
+	_config_scan "$EXPORT_FILE"
+}
+
+# nfs_active_units -- the NFS and RPC services, sockets and mounts that are active
+# now (starting nfs-server pulls in more than the six everybody knows: nfsdcld,
+# rpc-statd-notify, proc-fs-nfsd.mount ...), one per line. Setup writes this down
+# before it starts anything; teardown stops what has appeared since.
+nfs_active_units() {
+	local unit _rest out
+	out=$(systemctl list-units --state=active --plain --no-legend --no-pager 'nfs*' 'rpc*' 'proc-fs-nfsd*' 2>/dev/null || true)
+	while read -r unit _rest; do
+		case $unit in *.service | *.socket | *.mount) printf '%s\n' "$unit" ;; esac
+	done <<<"$out"
+	return 0
 }
 
 # client_is_this_machine CLIENT -- 0 if CLIENT can only be this machine: a
@@ -82,26 +115,23 @@ options_are_read_only() {
 }
 
 # nfs_mounts_of_share -- the mount point of every NFS mount of SHARE from this
-# machine, from /proc/self/mountinfo (which does not touch the network, so it
-# cannot hang on a mount whose server has gone). One per line.
+# machine, one per line (from mountinfo_rows, which does not touch the network,
+# so it cannot hang on a mount whose server has gone).
 nfs_mounts_of_share() {
-	local line left right point fstype source _rest
-	while IFS= read -r line; do
-		left=${line%% - *}
-		right=${line#* - }
-		read -r _ _ _ _ point _rest <<<"$left"
-		read -r fstype source _rest <<<"$right"
+	local _id point fstype source
+	while read -r _id point fstype source; do
 		case $fstype in nfs | nfs4) ;; *) continue ;; esac
 		case $source in
 		127.0.0.1:"$SHARE" | localhost:"$SHARE" | localhost.localdomain:"$SHARE") printf '%s\n' "$point" ;;
 		esac
-	done </proc/self/mountinfo
+	done < <(mountinfo_rows)
 	return 0
 }
 
 # foreign_config_files -- every exports file other than this task's own that has
-# a line for SHARE: /etc/exports and the other drop-ins. The task never edits
-# these; setup refuses to start while one exists and teardown names it.
+# a line for SHARE: /etc/exports and the other drop-ins. Setup refuses to start
+# while one exists with no record of an earlier run; teardown takes the lines out
+# (strip_share_lines).
 foreign_config_files() {
 	local f
 	for f in /etc/exports "$EXPORTS_DIR"/*.exports; do
@@ -142,21 +172,21 @@ other_share_mounts() {
 }
 
 # strip_share_lines FILE -- remove the lines that start with SHARE from FILE, by
-# writing the rest to a temporary copy (same owner and mode) in the same directory
-# and renaming it over FILE. Setup refuses to start while any such line exists, so
-# one found at teardown was added by the learner, and SHARE lives in this task's
-# private llwl-exam- namespace. A line that continues onto the next one, or a FILE
-# that is not a plain file, is not rewritten (returns 1).
+# writing the rest to EXPORTS_NEW (in /etc, so on the same filesystem and the
+# rename is atomic; same owner and mode as FILE) and renaming it over FILE. Setup
+# refuses to start while any such line exists, so one found at teardown was added
+# by the learner, and SHARE lives in this task's private llwl-exam- namespace. The
+# caller has EXPORTS_NEW on the manifest. A line that continues onto the next
+# one, or a FILE that is not a plain file, is not rewritten (returns 1).
 strip_share_lines() {
-	local file=$1 tmp pat
+	local file=$1 pat
 	pat="^[[:space:]]*${SHARE}/?([[:space:]]|\$)"
 	[[ -f $file && ! -L $file ]] || return 1
 	if grep -E -- "$pat" "$file" | grep -q '\\$'; then
 		return 1
 	fi
-	tmp=$(mktemp -- "/etc/llwl-exam-exports.XXXXXX") || return 1
-	if ! { cp -p -- "$file" "$tmp" && { grep -Ev -- "$pat" "$file" >"$tmp" || [[ $? -eq 1 ]]; } && mv -f -- "$tmp" "$file"; }; then
-		rm -f -- "$tmp"
+	if ! { cp -p -- "$file" "$EXPORTS_NEW" && { grep -Ev -- "$pat" "$file" >"$EXPORTS_NEW" || [[ $? -eq 1 ]]; } && mv -f -- "$EXPORTS_NEW" "$file"; }; then
+		rm -f -- "$EXPORTS_NEW"
 		return 1
 	fi
 }

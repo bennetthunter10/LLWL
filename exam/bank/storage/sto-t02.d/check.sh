@@ -30,6 +30,9 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 # shellcheck source=../../../../exercises/lib/common.sh
 source "$HERE/../../../../exercises/lib/common.sh"
+# mountinfo_rows, for lib.sh
+# shellcheck source=../../../lib/task-common.sh
+source "$HERE/../../../lib/task-common.sh"
 # shellcheck source=lib.sh
 source "$HERE/lib.sh"
 
