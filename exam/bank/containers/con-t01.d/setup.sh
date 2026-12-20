@@ -46,15 +46,23 @@ task_docker_state || state=$?
 if ((state != 0)); then
 	die "the docker daemon does not answer. Start it (sudo systemctl start docker), then start the task again."
 fi
-if ! task_docker image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
-	die "this task needs the image $BASE_IMAGE on this machine, and the runner pulls nothing. Pull it once (sudo docker pull $BASE_IMAGE), then start the task again."
-fi
+task_docker_need_image "$BASE_IMAGE"
 task_refuse_unowned "$TASKDIR" "$BUILD"
 task_refuse_nondir "$TASKDIR" "$BUILD"
 
-# The task owns the label llwl.exam=con-t01 from here on: teardown removes
-# containers that carry it, and only when the manifest says so.
-task_claim note "docker-label=$LABEL"
+# This plant's build id. The task owns the containers that carry it (the image
+# the learner builds has it as a label, and a container inherits its image's
+# labels), and teardown removes containers by it and by nothing else, only when
+# the manifest says so. A re-plant first removes the containers of the plant
+# before it, which an earlier build id still names.
+uuid=$(</proc/sys/kernel/random/uuid)
+token=${uuid//-/}
+uuid=$(</proc/sys/kernel/random/uuid)
+nonce=${uuid//-/}
+if old=$(task_note_get "docker-nonce=") && [[ -n $old && $old != "$nonce" ]]; then
+	task_docker_remove container "$NONCE_LABEL=$old" || die "containers of an earlier plant of this task could not be removed; see above."
+fi
+task_claim note "docker-nonce=$nonce"
 
 # ---------------------------------------------------------------------------
 # The build context. Parents before children, so teardown (which walks the
@@ -74,11 +82,6 @@ if [[ -e $BUILD || -L $BUILD ]]; then
 	rm -rf --one-file-system -- "$BUILD"
 fi
 mkdir -- "$BUILD"
-
-uuid=$(</proc/sys/kernel/random/uuid)
-token=${uuid//-/}
-uuid=$(</proc/sys/kernel/random/uuid)
-nonce=${uuid//-/}
 
 plant_context "$token" "$nonce"
 

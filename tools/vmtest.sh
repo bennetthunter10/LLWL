@@ -670,7 +670,7 @@ LEFTOVER_GLOBS=(
 # to-do list for making it mean more.
 UNMEASURED=(
 	'ACLs, on any path'
-	'Docker containers, images, networks and volumes'
+	'Docker images and volumes (containers and user-defined networks are measured by the container source)'
 )
 
 step "what this run measures"

@@ -48,9 +48,7 @@ task_docker_state || state=$?
 if ((state != 0)); then
 	die "the docker daemon does not answer. Start it (sudo systemctl start docker), then start the task again."
 fi
-if ! image_present; then
-	die "this task needs the image $IMAGE on this machine, and the runner pulls nothing. Pull it once (sudo docker pull $IMAGE), then start the task again."
-fi
+task_docker_need_image "$IMAGE"
 task_refuse_unowned "$TASKDIR"
 task_refuse_nondir "$TASKDIR"
 
@@ -60,17 +58,17 @@ all_containers=$(task_docker ps --all --format '{{.Names}}') || die "docker woul
 all_networks=$(task_docker network ls --format '{{.Name}}') || die "docker would not list networks."
 for n in "$WEB" "$CLIENT"; do
 	if grep -Fxq -- "$n" <<<"$all_containers" && ! task_manifest_has note "container=$n"; then
-		die "a container called $n already exists and this task did not create it. Rename or remove it, then start the task again."
+		die "a container called $n already exists and this task did not create it. If it carries the label $LABEL it is a leftover from an earlier exam: sudo docker rm --force $n. Otherwise it is somebody's: rename or remove it, then start the task again."
 	fi
 done
 if grep -Fxq -- "$NET" <<<"$all_networks" && ! task_manifest_has note "network=$NET"; then
-	die "a docker network called $NET already exists and this task did not create it. Remove it, then start the task again."
+	die "a docker network called $NET already exists and this task did not create it. If it carries the label $LABEL it is a leftover from an earlier exam: sudo docker network rm $NET. Otherwise it is somebody's: remove it, then start the task again."
 fi
 if [[ -z $(claimed_containers) ]] && ! task_manifest_has note "network=$NET"; then
 	stray=$(task_docker_pick container "$LABEL") || die "docker would not list containers."
-	[[ -z $stray ]] || die "a container labelled $LABEL exists and this task did not create it. Remove it, then start the task again."
+	[[ -z $stray ]] || die "a container labelled $LABEL exists and this task did not create it. It is a leftover from an earlier exam: sudo docker rm --force <name> (see sudo docker ps --all --filter label=$LABEL), then start the task again."
 	stray=$(task_docker_pick network "$LABEL") || die "docker would not list networks."
-	[[ -z $stray ]] || die "a network labelled $LABEL exists and this task did not create it. Remove it, then start the task again."
+	[[ -z $stray ]] || die "a network labelled $LABEL exists and this task did not create it. It is a leftover from an earlier exam: sudo docker network rm <name> (see sudo docker network ls --filter label=$LABEL), then start the task again."
 fi
 
 # ---------------------------------------------------------------------------
@@ -97,14 +95,10 @@ token=${uuid//-/}
 page=$(page_for "$token")
 page=${page%$'\n'}
 
-# The web container serves its page from the environment (see responder_script).
-# --init, so that docker stop does not wait ten seconds for a PID 1 that ignores
-# SIGTERM.
-task_docker network create --label "$LABEL" "$NET" >/dev/null
-task_docker run --detach --init --pull never --name "$WEB" --network "$NET" --label "$LABEL" \
-	--env "PAGE=$page" --entrypoint sh "$IMAGE" -c "$(responder_script)" >/dev/null || die "could not start $WEB."
-task_docker run --detach --init --pull never --name "$CLIENT" --label "$LABEL" "$IMAGE" sleep infinity >/dev/null ||
-	die "could not start $CLIENT."
+# The network, then the two containers (start_web and start_client, in lib.sh).
+task_docker network create --label "$LABEL" "$NET" >/dev/null || die "could not create $NET."
+start_web "$page" || die "could not start $WEB."
+start_client || die "could not start $CLIENT."
 web_id=$(task_docker container inspect --format '{{.Id}}' -- "$WEB")
 printf 'web_id=%s\ntoken=%s\n' "$web_id" "$token" >"$RECORD"
 chmod 0644 -- "$RECORD"

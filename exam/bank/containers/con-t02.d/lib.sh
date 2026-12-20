@@ -25,19 +25,20 @@ WEB=llwl-exam-web
 CLIENT=llwl-exam-client
 IMAGE=alpine:3
 
-# image_present -- is the image both containers run from on this machine?
-image_present() {
-	task_docker image inspect "$IMAGE" >/dev/null 2>&1
-}
-
 # responder_script -- the shell program the web container runs: it writes a one-shot
-# HTTP/1.0 responder (which reads the request up to the blank line, then answers
-# with the page in $PAGE) and serves it with busybox nc -lk, alpine having no httpd
-# applet.
+# HTTP/1.0 responder and serves it with busybox nc -lk, alpine having no httpd
+# applet. The responder appends the request line ("GET /path HTTP/1.1") to
+# /tmp/requests BEFORE it answers, in one printf, which is one write() to a file
+# opened for appending: lines from requests that arrive at the same moment do not
+# mix. Then it reads the headers up to the blank line and answers with the page in
+# $PAGE. The log is how the checker knows a request really reached this container.
 responder_script() {
 	cat <<'RESPONDER'
 cat >/respond.sh <<"R"
 #!/bin/sh
+read -r request
+request=${request%"$(printf "\r")"}
+printf "%s\n" "$request" >>/tmp/requests
 while read -r line; do
 	case $line in "" | "$(printf "\r")") break ;; esac
 done
@@ -48,24 +49,26 @@ exec nc -lk -p 80 -e /respond.sh
 RESPONDER
 }
 
+# start_web PAGE -- run the web container on the task's network, serving PAGE (see
+# responder_script). --init, so that docker stop does not wait ten seconds for a
+# PID 1 that ignores SIGTERM; --pull never, because the runner makes no network calls.
+start_web() {
+	task_docker run --detach --init --pull never --name "$WEB" --network "$NET" --label "$LABEL" \
+		--env "PAGE=$1" --entrypoint sh "$IMAGE" -c "$(responder_script)" >/dev/null
+}
+
+# start_client -- run the client container on docker's default bridge.
+start_client() {
+	task_docker run --detach --init --pull never --name "$CLIENT" --label "$LABEL" "$IMAGE" sleep infinity >/dev/null
+}
+
 # The page the web container serves, for a token.
 page_for() {
 	printf 'llwl-exam-web: the page is up. token=%s\n' "$1"
 }
 
-# record_get KEY -- print the value of KEY from the record file, or fail. Parsed
-# line by line as text, never sourced: the file is a file on disk.
-record_get() {
-	local line
-	[[ -r $RECORD ]] || return 1
-	while IFS= read -r line || [[ -n $line ]]; do
-		if [[ $line == "$1="* ]]; then
-			printf '%s\n' "${line#*=}"
-			return 0
-		fi
-	done <"$RECORD"
-	return 1
-}
+# record_get KEY -- print the value of KEY from the record file, or fail.
+record_get() { task_record_get "$RECORD" "$1"; }
 
 # claimed_containers -- the container names the manifest says this task made, one per
 # line. A name is on the task's list only if its note is there: a container that
@@ -92,5 +95,18 @@ remove_ours() {
 		nets[0]=$NET
 	fi
 	task_docker_remove network "$LABEL" ${nets[@]+"${nets[@]}"} || rc=1
+	return "$rc"
+}
+
+# keep_claims -- put this task's notes back into the manifest after the standard
+# teardown has dropped them, for a teardown whose docker step failed: the
+# containers or the network may still be there, and the notes are what lets the
+# next teardown (or setup, which refuses a leftover it has no note for) know they
+# are this task's.
+keep_claims() {
+	local n rc=0
+	for n in "$@"; do
+		task_manifest_add note "$n" || rc=1
+	done
 	return "$rc"
 }

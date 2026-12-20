@@ -238,6 +238,24 @@ task_note_get() {
 	printf '%s\n' "$val"
 }
 
+# task_record_get FILE KEY -- print the value of KEY from FILE, a text file of
+# "key=value" lines that a setup wrote for its checker (a token, a build id, a
+# hash), and return 0; return 1 and print nothing if FILE is not readable, KEY is
+# empty or no line starts with "KEY=". The value is everything after the first
+# "=" of the first such line. The file is read as text, line by line, and never
+# sourced: it is a file on disk. KEY is literal text, never a pattern.
+task_record_get() {
+	local file=${1-} key=${2-} line
+	[[ -n $key && -r $file ]] || return 1
+	while IFS= read -r line || [[ -n $line ]]; do
+		if [[ $line == "$key="* ]]; then
+			printf '%s\n' "${line#*=}"
+			return 0
+		fi
+	done <"$file"
+	return 1
+}
+
 # task_state_cleanup -- remove the manifest if nothing is left in it, then the
 # state directory if that is now empty. rmdir, never rm -rf: a directory with
 # anything else in it stays.

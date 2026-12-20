@@ -1366,6 +1366,12 @@ rm)
 	{ grep -v "^$last " "$db/ps.all" || true; } >"$db/ps.new"
 	mv "$db/ps.new" "$db/ps.all"
 	;;
+image)
+	case $2 in
+	inspect) grep -qx -- "$last" "$db/images.present" 2>/dev/null || exit 1 ;;
+	*) : >"$db/forbidden"; exit 99 ;;
+	esac
+	;;
 images)
 	case $* in
 	*dangling=true*) cat "$db/img.dangling" 2>/dev/null || true ;;
@@ -2177,6 +2183,18 @@ test_task_docker_timeout() {
 		"$(tt_rc)|$(grep '^timeout ' "$TT/log")"
 }
 
+test_task_docker_need_image() {
+	tt_new
+	printf '%s\n' 'alpine:3' 'ubuntu:24.04' >"$TT/db/images.present"
+	tt_eval $'source "$TD"; task_docker_need_image alpine:3; echo fine' TD="$TASKDOCKER"
+	assert_eq "task_docker_need_image: an image that is there passes" "0|fine" "$(tt_rc)|$(tt_out)"
+	tt_eval $'source "$TD"; task_docker_need_image alpine:3.19; echo fine' TD="$TASKDOCKER"
+	assert_eq "task_docker_need_image: another tag of the same image is not the image; the message says what to pull" \
+		"1|yes|yes|no" "$(tt_rc)|$(tt_err_has 'needs the image alpine:3.19')|$(tt_err_has 'sudo docker pull alpine:3.19')|$(tt_has fine)"
+	assert_eq "task_docker_need_image: it only looked (nothing was pulled or created)" "no|no" \
+		"$(grep -Eq 'pull|create|run' "$TT/log" && echo yes || echo no)|$([[ -e $TT/db/forbidden ]] && echo yes || echo no)"
+}
+
 test_task_docker_remove() {
 	tt_new
 	tt_docker_db
@@ -2194,7 +2212,7 @@ test_task_docker_remove() {
 	tt_new
 	tt_docker_db
 	printf '%s\n' n004 >"$TT/db/net.fail"
-	tt_eval $'source \"$TD\"; task_docker_remove network llwl.exam=con-t02 llwl-exam-net' TD="$TASKDOCKER" STUB_X=1
+	tt_eval $'source \"$TD\"; task_docker_remove network llwl.exam=con-t02 llwl-exam-net' TD="$TASKDOCKER"
 	assert_eq "task_docker_remove: a network docker refuses to remove is reported with docker's reason, and fails the call" \
 		"1|yes|yes" "$(tt_rc)|$(tt_err_has 'could not remove network llwl-exam-net')|$(tt_err_has 'active endpoints')"
 	assert_eq "task_docker_remove: it did not force it (no disconnect, no other network touched)" "no|no" \
@@ -2205,7 +2223,8 @@ test_task_docker_remove() {
 	printf '%s\n' bbb2 >"$TT/db/rm.fail"
 	tt_eval $'source \"$TD\"; task_docker_remove container llwl.exam=con-t02 llwl-exam-web llwl-exam-client' TD="$TASKDOCKER"
 	assert_eq "task_docker_remove: one container failing does not stop the rest; the call fails" \
-		"1|yes|aaa1,eee5" "$(tt_rc)|$(tt_err_has 'could not remove container llwl-exam-web')|$(grep -c 'rm --force' "$TT/log" | tr -d ' ' | sed 's/3/aaa1,eee5/')"
+		"1|yes|rm --force --volumes -- aaa1;rm --force --volumes -- bbb2;rm --force --volumes -- eee5" \
+		"$(tt_rc)|$(tt_err_has 'could not remove container llwl-exam-web')|$(grep '^docker rm ' "$TT/log" | sed 's/^docker //' | tr '\n' ';' | sed 's/;$//')"
 
 	tt_new
 	tt_docker_db
@@ -2226,6 +2245,29 @@ test_task_docker_report_images() {
 	tt_new
 	tt_eval $'source \"$TD\"; task_docker_report_images llwl.exam=con-t01' TD="$TASKDOCKER"
 	assert_eq "task_docker_report_images: nothing to report, nothing said" "0|" "$(tt_rc)|$(cat "$TT/stderr")"
+}
+
+test_task_record_get() {
+	local f
+	tt_new
+	f=$TT/record
+	printf '%s\n' 'token=abc' 'nonce=n=1=x' 'token2=zzz' 'empty=' 'token=again' >"$f"
+	printf 'last=noeol' >>"$f"
+	tt_eval $'task_record_get "$T_F" token; task_record_get "$T_F" nonce; task_record_get "$T_F" token2; task_record_get "$T_F" last' T_F="$f"
+	assert_eq "task_record_get: the value after the first '=', the first of a repeated key, a key that is a prefix of another, and a last line with no newline" \
+		"0|abc|n=1=x|zzz|noeol" "$(tt_rc)|$(tt_out | tr '\n' '|' | sed 's/|$//')"
+	tt_eval $'task_record_get "$T_F" empty; echo "rc=$?"' T_F="$f"
+	assert_eq "task_record_get: a key with an empty value prints an empty line and succeeds" "0|rc=0|" "$(tt_rc)|$(tt_out | tr '\n' '|' | sed 's/^|//')"
+	tt_eval $'task_record_get "$T_F" missing' T_F="$f"
+	assert_eq "task_record_get: a key that is not there fails and prints nothing" "1|" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_record_get "$T_F" tok' T_F="$f"
+	assert_eq "task_record_get: part of a key is not a key" "1|" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_record_get "$T_F" ""' T_F="$f"
+	assert_eq "task_record_get: an empty key matches nothing" "1|" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_record_get "$T_F" token' T_F="$TT/no-such-file"
+	assert_eq "task_record_get: a file that is not there fails" "1|" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_record_get "$T_F" ".*"' T_F="$f"
+	assert_eq "task_record_get: the key is literal text, never a pattern" "1|" "$(tt_rc)|$(tt_out)"
 }
 
 test_task_run_status_mapping() {
@@ -2502,6 +2544,7 @@ test_teardown_standard_user_home_gate
 test_teardown_standard_cleans_up_when_empty
 test_manifest_has_and_claim
 test_note_get
+test_task_record_get
 test_teardown_standard_stops_unit_whose_file_is_gone
 test_teardown_standard_removes_boot_links_of_its_units
 test_task_refuse_unowned
@@ -2510,6 +2553,7 @@ test_task_replant_unit
 test_mountinfo_rows
 test_task_docker_state
 test_task_docker_pick
+test_task_docker_need_image
 test_task_docker_timeout
 test_task_docker_remove
 test_task_docker_report_images

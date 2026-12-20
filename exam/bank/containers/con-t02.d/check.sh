@@ -2,26 +2,37 @@
 #
 # Exam task con-t02 -- checker. Run as yourself, not with sudo.
 #
-# Behavioural: it asks the client to fetch the web container's page, from inside
-# the client, and then asks whether what answered is the real web container.
+# Behavioural: it asks the client to fetch a page from the web container, from
+# inside the client, and then asks the web container whether it was really asked.
 #
 #   * the web container is the one setup made: the same container id (recorded at
 #     setup; a new container with the same name, labels and page has another),
 #     running, still labelled llwl.exam=con-t02;
-#   * the client is running, labelled, and keeps its own network namespace. The
-#     rule on host networking: a client on the host's network (--network host), or
-#     one sharing another container's (--network container:...), reaches the web
-#     container because it is not isolated at all, which hides the symptom instead
-#     of fixing it, so it fails. A client may be on the default bridge, on
-#     llwl-exam-net, or on both, and on no other network;
-#   * `docker exec llwl-exam-client wget` of http://<an address of the web
-#     container>/ returns the page with this plant's token. The fetch is made from
-#     inside the client, to the web container's own address on whichever network
-#     it is on, so a port published on the host, or a fetch from the host or from
-#     somewhere else, does not count.
+#   * the client is running, labelled, and has a network namespace of its own. The
+#     rule on host networking: a client on the host's network (--network host),
+#     with no network (none), or sharing another container's namespace
+#     (container:...) reaches the web container because it is not isolated at all,
+#     or says nothing about isolation, so each of those fails. Any other network
+#     setup is the learner's to choose: the default bridge, llwl-exam-net, a new
+#     network, by name or by id;
+#   * `docker exec llwl-exam-client /bin/busybox wget` of http://<an address of the
+#     web container>/<a path invented for this check> returns the page with this
+#     plant's token, AND the web container's own request log, read with docker exec
+#     in the web container, holds that exact path. Printing the right words is not
+#     enough: a stand-in for wget in the client (a script in /usr/local/bin, a
+#     replaced busybox) can print the page but cannot make the request appear in
+#     the log of a container it never reached. The path is new every time, so it
+#     cannot be prepared;
+#   * and the two containers share a network: the client reached the web container
+#     over one they are both on, not by a route made outside docker's networks.
+#
+# The fetch is made from inside the client, to the web container's own address on
+# whichever network it is on, so a port published on the host, or a fetch from the
+# host or from somewhere else, does not count.
 #
 # Docker is reached through sudo -n, as in the labs: the learner is never put in
-# the docker group. The only thing this runs inside a container is that wget.
+# the docker group. The only things this runs inside a container are that wget, in
+# the client, and a grep of the request log, in the web container.
 
 set -euo pipefail
 
@@ -77,23 +88,23 @@ fi
 # --- the client keeps its isolation -------------------------------------------
 
 client_ok=no
-client_fmt="{{.State.Running}}|{{index .Config.Labels \"llwl.exam\"}}|{{.HostConfig.NetworkMode}}|{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}"
+client_fmt="{{.State.Running}}|{{index .Config.Labels \"llwl.exam\"}}|{{.HostConfig.NetworkMode}}"
 if cl=$(task_docker container inspect --format "$client_fmt" -- "$CLIENT" 2>/dev/null); then
-	IFS='|' read -r running lbl mode nets <<<"$cl"
-	bad_net=""
-	for n in $nets; do
-		case $n in bridge | "$NET") ;; *) bad_net+="$n " ;; esac
-	done
-	case $mode in default | bridge | "$NET") mode_ok=yes ;; *) mode_ok=no ;; esac
+	IFS='|' read -r running lbl mode <<<"$cl"
 	if [[ $running != true ]]; then
 		fail "$CLIENT is not running"
 	elif [[ $lbl != con-t02 ]]; then
 		fail "$CLIENT does not carry the label $LABEL"
-	elif [[ $mode_ok != yes || -n $bad_net ]]; then
-		fail "$CLIENT is not in a network namespace of its own on the default bridge or $NET (network mode '$mode', networks: ${nets:-none})"
 	else
-		pass "$CLIENT is running, labelled, and not on the host's network"
-		client_ok=yes
+		case $mode in
+		host | none | container:*)
+			fail "$CLIENT does not have a network namespace of its own (network mode '${mode:0:20}')"
+			;;
+		*)
+			pass "$CLIENT is running, labelled, and has a network namespace of its own"
+			client_ok=yes
+			;;
+		esac
 	fi
 else
 	fail "there is no container called $CLIENT"
@@ -101,23 +112,45 @@ fi
 
 # --- the fetch ------------------------------------------------------------------
 
+# net_ids CONTAINER -- the ids of the networks CONTAINER is attached to.
+net_ids() {
+	task_docker container inspect --format '{{range .NetworkSettings.Networks}}{{.NetworkID}} {{end}}' -- "$1" 2>/dev/null || true
+}
+
 if [[ $web_ok == yes && $client_ok == yes ]]; then
 	ips=$(task_docker container inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' -- "$WEB" 2>/dev/null || true)
 	reached=""
 	tried=""
+	unlogged=""
 	for ip in $ips; do
 		# A stopped container prints "invalid IP", and an empty one nothing: only a
 		# dotted address is asked for.
 		[[ $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
 		tried+="$ip "
-		got=$(task_docker_timeout 15 exec "$CLIENT" wget -q -O- -T 3 "http://$ip/" 2>/dev/null || true)
-		if [[ $got == "$page" ]]; then
+		path="llwl-$RANDOM-$$-$SECONDS"
+		got=$(task_docker_timeout 15 exec "$CLIENT" /bin/busybox wget -q -O- -T 3 "http://$ip/$path" 2>/dev/null || true)
+		[[ $got == "$page" ]] || continue
+		# The web container's own log: was this request really made to it?
+		if task_docker_timeout 15 exec "$WEB" grep -Fq -- "GET /$path " /tmp/requests 2>/dev/null; then
 			reached=$ip
 			break
 		fi
+		unlogged+="$ip "
 	done
 	if [[ -n $reached ]]; then
-		pass "from inside $CLIENT, http://$reached/ returns $WEB's page"
+		pass "from inside $CLIENT, http://$reached/ returns $WEB's page, and $WEB logged the request"
+		shared=no
+		cn=" $(net_ids "$CLIENT")"
+		for id in $(net_ids "$WEB"); do
+			case $cn in *" $id "*) shared=yes ;; esac
+		done
+		if [[ $shared == yes ]]; then
+			pass "$CLIENT and $WEB are on a network in common"
+		else
+			fail "$CLIENT reached $WEB, but not over a docker network the two containers share"
+		fi
+	elif [[ -n $unlogged ]]; then
+		fail "from inside $CLIENT the page at ${unlogged% } came back, but $WEB has no record of the request: something other than $WEB answered"
 	elif [[ -n $tried ]]; then
 		fail "from inside $CLIENT, fetching the page at ${tried% } fails or times out"
 	else

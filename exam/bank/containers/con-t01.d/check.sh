@@ -63,7 +63,7 @@ trap cleanup EXIT
 run_image() {
 	local rc=0
 	RUN_OUT=$(task_docker_timeout 30 run --rm --pull never --network none \
-		--name "$RUN_NAME" --label "$LABEL" "$@" 2>/dev/null) || rc=$?
+		--name "$RUN_NAME" --label "$LABEL" --label "$NONCE_LABEL=$nonce" "$@" 2>/dev/null) || rc=$?
 	cleanup
 	return "$rc"
 }
@@ -80,9 +80,11 @@ image_problems() {
 	"[\"$APP\"] null" | "[\"$APP\"] []" | "[\"/bin/sh\",\"-c\",\"$APP\"] null" | "[\"/bin/sh\",\"-c\",\"$APP\"] []") ;;
 	*) echo "its default command is not $APP" ;;
 	esac
-	# The base image's own history has an ADD of its root filesystem, which says
-	# nothing about this build, so that line is left out.
-	hist=$(task_docker history --no-trunc --format '{{.CreatedBy}}' -- "$id" 2>/dev/null | grep -E '(COPY|ADD) ' | grep -v 'minirootfs' || true)
+	# A COPY or ADD that puts something under /app: the legacy builder writes
+	# "COPY file:<sha> in /app/hello.sh", BuildKit "COPY hello.sh /app/hello.sh #
+	# buildkit". The base image's own ADD of its root filesystem puts nothing
+	# there, so it does not count.
+	hist=$(task_docker history --no-trunc --format '{{.CreatedBy}}' -- "$id" 2>/dev/null | grep -E '(COPY|ADD) .*/app' || true)
 	if [[ -z $hist ]]; then
 		echo "no COPY step is in its history: it was not built from a Dockerfile that copies a program in"
 	fi

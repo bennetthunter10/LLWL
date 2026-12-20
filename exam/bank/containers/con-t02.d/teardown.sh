@@ -34,18 +34,32 @@ need_root
 
 rc=0
 state=0
-# Said before the standard teardown drops the notes.
-if task_manifest_trusted "$(task_manifest_file)" && task_manifest_has path "$TASKDIR"; then
+docker_rc=0
+claims=()
+# Said before the standard teardown drops the notes. The task has run here if the
+# manifest holds its state directory, or notes a failed earlier teardown put back.
+if task_manifest_trusted "$(task_manifest_file)"; then
+	for n in "container=$WEB" "container=$CLIENT" "network=$NET"; do
+		if task_manifest_has note "$n"; then claims[${#claims[@]}]=$n; fi
+	done
+fi
+if ((${#claims[@]} > 0)) || { task_manifest_trusted "$(task_manifest_file)" && task_manifest_has path "$TASKDIR"; }; then
 	task_docker_state || state=$?
 	case $state in
-	0) remove_ours || rc=1 ;;
+	0) remove_ours || docker_rc=1 ;;
 	1) info "docker is not installed, so there are no containers or networks to remove." ;;
 	*)
-		warn "the docker daemon does not answer, so this task's containers and network could not be looked for. Start docker, then: sudo docker ps --all --filter label=$LABEL"
-		rc=1
+		warn "the docker daemon does not answer, so this task's containers and network could not be looked for. Start docker, then remove them: sudo docker rm --force $WEB $CLIENT; sudo docker network rm $NET   (sudo docker ps --all --filter label=$LABEL lists anything else it labelled)"
+		docker_rc=1
 		;;
 	esac
 fi
+rc=$docker_rc
 
 task_teardown_standard || rc=$?
+# The docker step failed: put the notes back, so that the next teardown or setup
+# still knows the containers and the network are this task's.
+if ((docker_rc)); then
+	keep_claims ${claims[@]+"${claims[@]}"} || rc=1
+fi
 exit "$rc"

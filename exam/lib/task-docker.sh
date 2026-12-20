@@ -65,6 +65,15 @@ task_docker_state() {
 	task_docker info >/dev/null 2>&1 || return 2
 }
 
+# task_docker_need_image IMAGE -- die unless IMAGE is already on this machine. A
+# task's setup calls it: the runner pulls nothing, so a task that needs a base
+# image cannot be set fairly without it, and the message says how to get it.
+task_docker_need_image() {
+	if ! task_docker image inspect "$1" >/dev/null 2>&1; then
+		die "this task needs the image $1 on this machine, and the runner pulls nothing. Pull it once (sudo docker pull $1), then start the task again."
+	fi
+}
+
 # task_docker_pick KIND LABEL [NAME...] -- print the full id of every KIND
 # (container or network) that carries the label LABEL (key=value, matched whole)
 # or whose name is exactly one of the NAMEs, one per line, each once. Returns 1,

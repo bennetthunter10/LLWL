@@ -27,19 +27,8 @@ BASE_IMAGE=alpine:3
 # Where the program sits in the image and what the image runs by default.
 APP=/app/hello.sh
 
-# record_get KEY -- print the value of KEY from the record file, or fail. Parsed
-# line by line as text, never sourced: the file is a file on disk.
-record_get() {
-	local line
-	[[ -r $RECORD ]] || return 1
-	while IFS= read -r line || [[ -n $line ]]; do
-		if [[ $line == "$1="* ]]; then
-			printf '%s\n' "${line#*=}"
-			return 0
-		fi
-	done <"$RECORD"
-	return 1
-}
+# record_get KEY -- print the value of KEY from the record file, or fail.
+record_get() { task_record_get "$RECORD" "$1"; }
 
 # plant_context TOKEN NONCE -- write the two files of the build context into
 # $BUILD (which must exist): the program, which prints one line carrying TOKEN,
