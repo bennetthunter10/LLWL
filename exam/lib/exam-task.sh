@@ -43,11 +43,35 @@ _task_priv() {
 	${prefix[@]+"${prefix[@]}"} "$@"
 }
 
-# _task_as_root SCRIPT ID -- run one of a task's root scripts with the session
-# environment, with stdin closed so it cannot swallow the answers waiting for the
-# runner. Closed-book mode hides the script's stdout; its errors always show.
+# _task_as_root SCRIPT ID [buffered] -- run one of a task's root scripts with the
+# session environment, with stdin closed so it cannot swallow the answers waiting
+# for the runner. Closed-book mode hides the script's stdout; its errors always
+# show.
+#
+# With "buffered" the script's output goes to two temporary files and is shown
+# only once it has finished, with write errors ignored. Teardown runs this way:
+# it runs as root and may be the only thing between the machine and a leftover
+# account or unit, and a reader that has gone (the runner piped into head, a
+# closed terminal) would otherwise kill it with SIGPIPE, half way, on its next
+# line of output. If the files cannot be made it runs unbuffered instead.
 _task_as_root() {
 	local -a cmd=(env "EXAM_MANIFEST=${EXAM_MANIFEST:-}" "EXAM_TASK_ID=$2" "EXAM_STATE_DIR=$EXAM_STATE_DIR" bash "$1")
+	local out="" err="" rc=0
+	if [[ ${3-} == buffered ]]; then
+		out=$(mktemp "${TMPDIR:-/tmp}/llwl-exam-out.XXXXXX" 2>/dev/null) || out=""
+		err=$(mktemp "${TMPDIR:-/tmp}/llwl-exam-err.XXXXXX" 2>/dev/null) || err=""
+		if [[ -z $out || -z $err ]]; then
+			rm -f -- "$out" "$err"
+			out="" err=""
+		fi
+	fi
+	if [[ -n $out ]]; then
+		_task_priv "${cmd[@]}" </dev/null >"$out" 2>"$err" || rc=$?
+		if [[ ${EXAM_TASK_QUIET:-0} != 1 ]]; then cat -- "$out" 2>/dev/null || true; fi
+		cat -- "$err" >&2 2>/dev/null || true
+		rm -f -- "$out" "$err"
+		return "$rc"
+	fi
 	if [[ ${EXAM_TASK_QUIET:-0} == 1 ]]; then
 		_task_priv "${cmd[@]}" </dev/null >/dev/null
 	else
@@ -140,7 +164,7 @@ task_session_end() {
 	i=${#TASK_STARTED_DIRS[@]}
 	while ((i > 0)); do
 		i=$((i - 1))
-		if ! _task_as_root "${TASK_STARTED_DIRS[i]}/teardown.sh" "${TASK_STARTED_IDS[i]}"; then
+		if ! _task_as_root "${TASK_STARTED_DIRS[i]}/teardown.sh" "${TASK_STARTED_IDS[i]}" buffered; then
 			warn "tearing down ${TASK_STARTED_IDS[i]} did not finish cleanly; see above."
 			rc=1
 		fi

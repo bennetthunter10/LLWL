@@ -193,6 +193,26 @@ task_manifest_add() {
 	)
 }
 
+# task_manifest_has KIND VALUE -- 0 if the manifest holds the exact line
+# "<EXAM_TASK_ID> KIND VALUE" for the task running now, 1 if not (or if there is
+# no manifest). Whole-line, fixed-string match: a value is never read as a
+# pattern, and another task's line, or a line for a longer value, does not count.
+# This is how a setup tells what an earlier run of the same task made (and so
+# may touch again) from what was already on the machine (and may not).
+task_manifest_has() {
+	local m
+	m=$(task_manifest_file)
+	[[ -f $m ]] && grep --quiet --line-regexp --fixed-strings -- "${EXAM_TASK_ID:-standalone} ${1-} ${2-}" "$m"
+}
+
+# task_claim KIND VALUE -- record KIND VALUE in the manifest unless this task
+# has recorded it already. A setup calls it BEFORE it creates the thing, so an
+# interrupted setup is still cleaned up, and a re-plant does not write a second
+# line. Fails, like task_manifest_add, when the line cannot be written.
+task_claim() {
+	task_manifest_has "$@" || task_manifest_add "$@"
+}
+
 # task_state_cleanup -- remove the manifest if nothing is left in it, then the
 # state directory if that is now empty. rmdir, never rm -rf: a directory with
 # anything else in it stays.
@@ -271,11 +291,19 @@ _task_drop_unit() {
 	fi
 	info "disabling $1"
 	if ! systemctl disable --now -- "$1" >/dev/null 2>&1; then
+		# disable --now cannot stop a unit whose file has gone (a learner removed
+		# it and ran daemon-reload while it was running): systemd still has it
+		# active, as "not-found", and it holds on to whatever it was doing.
+		# Stopping it by name works on that, so try that before giving up.
+		systemctl stop -- "$1" >/dev/null 2>&1 || true
 		if systemctl is-active --quiet -- "$1" 2>/dev/null; then
-			_TASK_WHY="it is still running after systemctl disable --now"
+			_TASK_WHY="it is still running after systemctl disable --now and systemctl stop"
 			return 2
 		fi
 	fi
+	# A unit that failed, or was stopped from a vanished file, stays in the unit
+	# list as "failed" until it is reset.
+	systemctl reset-failed -- "$1" >/dev/null 2>&1 || true
 }
 
 # _task_drop_user VALUE -- 0 done, 1 refused, 2 failed. The home directory goes

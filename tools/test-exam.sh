@@ -1281,7 +1281,14 @@ cat >"$TSTUB/systemctl" <<'STUB'
 printf 'systemctl %s\n' "$*" >>"$TT_LOG"
 case $1 in
 disable) exit "${STUB_DISABLE_RC:-0}" ;;
-is-active) exit "${STUB_ACTIVE_RC:-3}" ;;
+stop)
+	[[ -z ${STUB_STOP_WORKS:-} ]] || : >"$STUB_DB/stopped"
+	exit 0
+	;;
+is-active)
+	[[ ! -f $STUB_DB/stopped ]] || exit 3
+	exit "${STUB_ACTIVE_RC:-3}"
+	;;
 esac
 exit 0
 STUB
@@ -1438,8 +1445,8 @@ test_teardown_standard_removes_allowed_entries() {
 	tt_write_mf "t1 path $s/t1" "t1 note anything at all" "t1 user llwl-exam-u1" \
 		"t1 group llwl-exam-g1" "t1 unit llwl-exam-a.service"
 	tt_teardown t1
-	assert_eq "teardown: reverse order (unit, group, user), one daemon-reload at the end, a note is not acted on" \
-		"systemctl disable --now -- llwl-exam-a.service|groupdel -- llwl-exam-g1|userdel --remove -- llwl-exam-u1|systemctl daemon-reload" \
+	assert_eq "teardown: reverse order (unit, group, user), the unit reset, one daemon-reload at the end, a note is not acted on" \
+		"systemctl disable --now -- llwl-exam-a.service|systemctl reset-failed -- llwl-exam-a.service|groupdel -- llwl-exam-g1|userdel --remove -- llwl-exam-u1|systemctl daemon-reload" \
 		"$(tt_log)"
 	assert_eq "teardown: returns 0, removes the path, and the emptied manifest goes with it" \
 		"0|no|MISSING" "$(tt_rc)|$(tt_exists "$s/t1")|$(tt_mf)"
@@ -1761,6 +1768,90 @@ test_teardown_standard_cleans_up_when_empty() {
 		"0|no" "$(tt_rc)|$(tt_exists "$TT/state")"
 }
 
+test_manifest_has_and_claim() {
+	local m
+	tt_new
+	m=$TT/state/session.manifest
+	tt_write_mf "t1 path /x/llwl-exam-a" "t2 path /x/llwl-exam-b" "t1 user llwl-exam-u" "standalone note n"
+	tt_eval $'for v in /x/llwl-exam-a /x/llwl-exam-b /x/llwl-exam-a/sub "/x/llwl-exam-."; do
+	if task_manifest_has path "$v"; then printf yes; else printf no; fi
+	printf " "
+done' EXAM_TASK_ID=t1
+	assert_eq "task_manifest_has: this task's exact line only (not another task's, a longer value, or a regex match)" \
+		"yes no no no " "$(tt_out)"
+	tt_eval $'if task_manifest_has user llwl-exam-u; then echo yes; else echo no; fi' EXAM_TASK_ID=t1
+	assert_eq "task_manifest_has: the kind is part of the match" "yes" "$(tt_out)"
+	tt_eval $'if task_manifest_has path /x/llwl-exam-a; then echo yes; else echo no; fi' EXAM_TASK_ID=t
+	assert_eq "task_manifest_has: an id that is only a prefix of the owner does not match" "no" "$(tt_out)"
+	tt_eval $'if task_manifest_has note n; then echo yes; else echo no; fi'
+	assert_eq "task_manifest_has: without EXAM_TASK_ID the owner is 'standalone'" "yes" "$(tt_out)"
+	tt_new
+	tt_eval $'if task_manifest_has path /x/llwl-exam-a; then echo yes; else echo no; fi' EXAM_TASK_ID=t1
+	assert_eq "task_manifest_has: no manifest at all is a no, not an error" "0|no" "$(tt_rc)|$(tt_out)"
+	m=$TT/state/session.manifest
+	tt_eval $'task_claim path /x/llwl-exam-a; task_claim path /x/llwl-exam-a; task_claim user llwl-exam-u' EXAM_TASK_ID=t1
+	assert_eq "task_claim: records a line once, however often it is called" \
+		"0|t1 path /x/llwl-exam-a|t1 user llwl-exam-u" "$(tt_rc)|$(tr '\n' '|' <"$m" | sed 's/|$//')"
+	tt_eval $'task_claim path /x/llwl-exam-a' EXAM_TASK_ID=t2
+	assert_eq "task_claim: another task still gets its own line for the same value" \
+		"t2 path /x/llwl-exam-a" "$(tail -1 "$m")"
+	tt_eval $'task_claim image busybox' EXAM_TASK_ID=t1
+	assert_eq "task_claim: an unknown kind is refused like task_manifest_add, and nothing is written" \
+		"1|3" "$(tt_rc)|$(wc -l <"$m" | tr -d ' ')"
+}
+
+# A unit whose file a learner removed (and daemon-reloaded) while it was running
+# is still active, as not-found. disable --now cannot stop it; stop by name can.
+test_teardown_standard_stops_unit_whose_file_is_gone() {
+	tt_new
+	tt_write_mf "t1 unit llwl-exam-a.service"
+	tt_teardown t1 STUB_DISABLE_RC=1 STUB_ACTIVE_RC=0 STUB_STOP_WORKS=1
+	assert_eq "unit with no file, still active: disable --now fails, stop is tried and works; reset, rc 0, line gone" \
+		"0|MISSING|systemctl disable --now -- llwl-exam-a.service|systemctl stop -- llwl-exam-a.service|systemctl is-active --quiet -- llwl-exam-a.service|systemctl reset-failed -- llwl-exam-a.service|systemctl daemon-reload" \
+		"$(tt_rc)|$(tt_mf)|$(tt_log)"
+	tt_write_mf "t1 unit llwl-exam-a.service"
+	: >"$TT/log"
+	rm -f "$TT/db/stopped"
+	tt_teardown t1 STUB_DISABLE_RC=1 STUB_ACTIVE_RC=0
+	assert_eq "unit that stop does not stop either: still a failure, the line stays, stop was tried" \
+		"1|t1 unit llwl-exam-a.service|yes|yes" \
+		"$(tt_rc)|$(tt_mf)|$(tt_err_has 'could not remove unit')|$(grep -q '^systemctl stop' "$TT/log" && echo yes || echo no)"
+}
+
+# tt_eval_closed_stdout CODE [VAR=value ...] -- tt_eval with the case's standard
+# output going to a reader that has already gone, as when the runner is piped into
+# something that exits early. Standard error and the status are kept as usual.
+tt_eval_closed_stdout() {
+	local code=$1 rc=0
+	local -a extra=()
+	shift
+	while [[ $# -gt 0 ]]; do
+		extra[${#extra[@]}]=$1
+		shift
+	done
+	env -u EXAM_TASK_ID -u EXAM_TASK_QUIET -u EXAM_FAKE_ROOT -u EXAM_FINDMNT \
+		PATH="$TSTUB:$PATH" TT_LOG="$TT/log" STUB_DB="$TT/db" TASK_COMMON="$TASKCOMMON" TT_B="$TT/bank" \
+		EXAM_STATE_DIR="$TT/state" EXAM_MANIFEST="$TT/state/session.manifest" RUN_PRIV= \
+		${extra[@]+"${extra[@]}"} \
+		"$BASH" -c $'set -euo pipefail; source "$1"; source "$2"; eval "$3"' _ "$HERE/../exam/lib/exam-common.sh" "$TASKLIB" "$code" \
+		<"$TT/in" 2>"$TT/stderr" | true || rc=$?
+	printf '%s\n' "$rc" >"$TT/rc"
+}
+
+test_session_end_survives_a_closed_stdout() {
+	tt_new
+	tt_mk_task a
+	printf '\n' >"$TT/in"
+	# The first part writes to a file; only task_session_end faces the dead pipe,
+	# and it waits until the reader has certainly exited.
+	tt_eval_closed_stdout $'{ task_session_start; task_run "$TT_B/alpha/a.q"; } >"$TT_B/pre.out"
+sleep 0.5
+task_session_end' T_CHATTER=1
+	assert_eq "session end with stdout closed: the teardown ran to the end (its last line is in the log)" \
+		"1|1" "$(grep -c '^teardown a' "$TT/log" || true)|$(grep -c '^done-teardown a' "$TT/log" || true)"
+	assert_eq "session end with stdout closed: the state dir and manifest are gone" "no" "$(tt_exists "$TT/state")"
+}
+
 test_session_start_creates_private_manifest() {
 	local s m
 	tt_new
@@ -1815,7 +1906,9 @@ SCRIPT
 set -euo pipefail
 source "$TASK_COMMON"
 printf 'teardown %s\n' "$EXAM_TASK_ID" >>"$TT_LOG"
+if [[ -n ${T_CHATTER:-} ]]; then echo "chatter from the teardown"; fi
 task_teardown_standard
+if [[ -n ${T_CHATTER:-} ]]; then printf 'done-teardown %s\n' "$EXAM_TASK_ID" >>"$TT_LOG"; fi
 [[ ${T_FAIL_TEARDOWN:-} != "$EXAM_TASK_ID" ]]
 SCRIPT
 	printf '#!/usr/bin/env bash\nexit 0\n' >"$d/$id.d/solve.sh"
@@ -2096,6 +2189,9 @@ test_teardown_standard_symlinks
 test_teardown_standard_tolerates_what_is_gone
 test_teardown_standard_user_home_gate
 test_teardown_standard_cleans_up_when_empty
+test_manifest_has_and_claim
+test_teardown_standard_stops_unit_whose_file_is_gone
+test_session_end_survives_a_closed_stdout
 test_session_start_creates_private_manifest
 test_task_run_status_mapping
 test_task_run_setup_failure_and_teardown
