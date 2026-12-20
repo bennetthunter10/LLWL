@@ -1263,6 +1263,7 @@ test_review_none_missed() {
 
 TASKLIB=$HERE/../exam/lib/exam-task.sh
 TASKCOMMON=$HERE/../exam/lib/task-common.sh
+TASKDOCKER=$HERE/../exam/lib/task-docker.sh
 TTBASE=$(cd -P -- "$TMP" && pwd -P)/task
 TSTUB=$TTBASE/bin
 TT_N=0
@@ -1312,6 +1313,75 @@ printf 'groupdel %s\n' "$*" >>"$TT_LOG"
 for last; do :; done
 { grep -v "^$last:" "$STUB_DB/group" || true; } >"$STUB_DB/group.new"
 mv "$STUB_DB/group.new" "$STUB_DB/group"
+STUB
+cat >"$TSTUB/docker" <<'STUB'
+#!/usr/bin/env bash
+# A stand-in for docker that answers from files in $STUB_DB and logs every call.
+# Anything it does not know (prune, rmi, image rm, volume rm ...) is recorded in
+# $STUB_DB/forbidden and fails, so a test can say none of that was ever asked.
+printf 'docker %s\n' "$*" >>"$TT_LOG"
+db=$STUB_DB
+for last; do :; done
+name_of() { awk -v i="$1" '$1 == i { print $2 }' "$db/$2" 2>/dev/null; }
+case $1 in
+info) exit "${STUB_DOCKER_INFO_RC:-0}" ;;
+ps)
+	[[ -z ${STUB_DOCKER_PS_FAIL:-} ]] || exit 1
+	case $* in *--quiet*) cat "$db/ps.label" 2>/dev/null || true ;; *) cat "$db/ps.all" 2>/dev/null || true ;; esac
+	;;
+network)
+	case $2 in
+	ls) case $* in *--quiet*) cat "$db/net.label" 2>/dev/null || true ;; *) cat "$db/net.all" 2>/dev/null || true ;; esac ;;
+	inspect)
+		n=$(name_of "$last" net.all)
+		[[ -n $n ]] || exit 1
+		case $* in *--format*) printf '%s\n' "$n" ;; esac
+		;;
+	rm)
+		if grep -qx "$last" "$db/net.fail" 2>/dev/null; then
+			echo "Error response from daemon: network has active endpoints" >&2
+			exit 1
+		fi
+		{ grep -v "^$last " "$db/net.all" || true; } >"$db/net.new"
+		mv "$db/net.new" "$db/net.all"
+		;;
+	*) : >"$db/forbidden"; exit 99 ;;
+	esac
+	;;
+container)
+	case $2 in
+	inspect)
+		n=$(name_of "$last" ps.all)
+		[[ -n $n ]] || exit 1
+		case $* in *--format*) printf '/%s\n' "$n" ;; esac
+		;;
+	*) : >"$db/forbidden"; exit 99 ;;
+	esac
+	;;
+rm)
+	if grep -qx "$last" "$db/rm.fail" 2>/dev/null; then
+		echo "Error: cannot remove" >&2
+		exit 1
+	fi
+	{ grep -v "^$last " "$db/ps.all" || true; } >"$db/ps.new"
+	mv "$db/ps.new" "$db/ps.all"
+	;;
+images)
+	case $* in
+	*dangling=true*) cat "$db/img.dangling" 2>/dev/null || true ;;
+	*) cat "$db/img.tagged" 2>/dev/null || true ;;
+	esac
+	;;
+*) : >"$db/forbidden"; exit 99 ;;
+esac
+STUB
+cat >"$TSTUB/timeout" <<'STUB'
+#!/usr/bin/env bash
+# A stand-in for timeout: log it, drop its options and the limit, run the rest.
+printf 'timeout %s\n' "$*" >>"$TT_LOG"
+while [[ $1 == --* ]]; do shift; done
+shift
+exec "$@"
 STUB
 # A stand-in for sudo: log what it was asked to run, then run it.
 cat >"$TSTUB/fakepriv" <<'STUB'
@@ -2050,6 +2120,114 @@ SCRIPT
 # The task code common to the next few tests: open a session, run task a.
 TT_RUN_A=$'task_session_start; rc=0; task_run "$TT_B/alpha/a.q" || rc=$?; echo "rc=$rc id=${EXAM_TASK_ID:-}"'
 
+# ---------------------------------------------------------------------------
+# exam/lib/task-docker.sh, against a stand-in docker (see TSTUB/docker above)
+# ---------------------------------------------------------------------------
+
+# tt_docker_db -- the stand-in's world: a container carrying the label, four that
+# merely have a name like ours, and the three networks docker always has plus ours.
+tt_docker_db() {
+	printf '%s\n' "aaa1 learner-extra" "bbb2 llwl-exam-web" "ccc3 llwl-exam-web2" "ddd4 xllwl-exam-web" "eee5 llwl-exam-client" >"$TT/db/ps.all"
+	printf '%s\n' "aaa1" >"$TT/db/ps.label"
+	printf '%s\n' "n001 bridge" "n002 host" "n003 none" "n004 llwl-exam-net" "n005 llwl-exam-net2" >"$TT/db/net.all"
+	: >"$TT/db/net.label"
+}
+
+test_task_docker_state() {
+	tt_new
+	tt_eval $'source "$TD"; rc=0; task_docker_state || rc=$?; echo "$rc"' TD="$TASKDOCKER"
+	assert_eq "task_docker_state: installed and answering is 0" "0|0" "$(tt_rc)|$(tt_out)"
+	tt_eval $'source "$TD"; rc=0; task_docker_state || rc=$?; echo "$rc"' TD="$TASKDOCKER" STUB_DOCKER_INFO_RC=1
+	assert_eq "task_docker_state: installed but the daemon does not answer is 2" "0|2" "$(tt_rc)|$(tt_out)"
+	tt_eval $'source "$TD"; rc=0; task_docker_state || rc=$?; echo "$rc"' TD="$TASKDOCKER" TASK_DOCKER_BIN=llwl-no-such-docker
+	assert_eq "task_docker_state: not installed is 1" "0|1" "$(tt_rc)|$(tt_out)"
+}
+
+test_task_docker_pick() {
+	tt_new
+	tt_docker_db
+	tt_eval $'source \"$TD\"; task_docker_pick container llwl.exam=con-t02 llwl-exam-web llwl-exam-client' TD="$TASKDOCKER"
+	assert_eq "task_docker_pick: the label, plus the exact names listed, each once" \
+		"0|aaa1 bbb2 eee5" "$(tt_rc)|$(tt_out | tr '\n' ' ' | sed 's/ $//')"
+	assert_eq "task_docker_pick: a longer name (llwl-exam-web2), a prefixed one and an unlisted one are not picked" \
+		"no|no|no" "$(tt_has ccc3)|$(tt_has ddd4)|$(tt_has zzz9)"
+	assert_eq "task_docker_pick: the label is passed to docker as a whole key=value filter" \
+		"yes" "$(grep -Fq 'filter label=llwl.exam=con-t02' "$TT/log" && echo yes || echo no)"
+	tt_eval $'source \"$TD\"; task_docker_pick container llwl.exam=con-t02' TD="$TASKDOCKER"
+	assert_eq "task_docker_pick: with no names, only what carries the label" "0|aaa1" "$(tt_rc)|$(tt_out)"
+	tt_eval $'source \"$TD\"; task_docker_pick network llwl.exam=con-t02 bridge host none llwl-exam-net' TD="$TASKDOCKER"
+	assert_eq "task_docker_pick: docker's own bridge, host and none are never picked by name; llwl-exam-net2 is not llwl-exam-net" \
+		"0|n004" "$(tt_rc)|$(tt_out)"
+	tt_eval $'source \"$TD\"; task_docker_pick volume x' TD="$TASKDOCKER"
+	assert_eq "task_docker_pick: only containers and networks, nothing else" "1|" "$(tt_rc)|$(tt_out)"
+	tt_eval $'source \"$TD\"; task_docker_pick container llwl.exam=con-t02 llwl-exam-web' TD="$TASKDOCKER" STUB_DOCKER_PS_FAIL=1
+	assert_eq "task_docker_pick: docker failing is a failure, not an empty answer" "1|" "$(tt_rc)|$(tt_out)"
+}
+
+test_task_docker_timeout() {
+	tt_new
+	tt_docker_db
+	tt_eval $'source "$TD"; TASK_DOCKER=(fakepriv docker); task_docker_timeout 7 ps --all' TD="$TASKDOCKER"
+	assert_eq "task_docker_timeout: the limit is applied after the privilege prefix, to docker itself" \
+		"0|priv timeout --kill-after=5 7 docker ps --all|timeout --kill-after=5 7 docker ps --all" \
+		"$(tt_rc)|$(grep '^priv ' "$TT/log")|$(grep '^timeout ' "$TT/log")"
+	: >"$TT/log"
+	tt_eval $'source "$TD"; task_docker_timeout 7 info' TD="$TASKDOCKER"
+	assert_eq "task_docker_timeout: with plain docker there is no prefix" "0|timeout --kill-after=5 7 docker info" \
+		"$(tt_rc)|$(grep '^timeout ' "$TT/log")"
+}
+
+test_task_docker_remove() {
+	tt_new
+	tt_docker_db
+	tt_eval $'source \"$TD\"; task_docker_remove container llwl.exam=con-t02 llwl-exam-web llwl-exam-client' TD="$TASKDOCKER"
+	assert_eq "task_docker_remove: containers removed are the labelled one and the two exact names" \
+		"0|rm --force --volumes -- aaa1;rm --force --volumes -- bbb2;rm --force --volumes -- eee5" \
+		"$(tt_rc)|$(grep '^docker rm ' "$TT/log" | sed 's/^docker //' | tr '\n' ';' | sed 's/;$//')"
+	assert_eq "task_docker_remove: the lookalikes are still there" \
+		"ccc3 llwl-exam-web2;ddd4 xllwl-exam-web" "$(tr '\n' ';' <"$TT/db/ps.all" | sed 's/;$//')"
+	assert_eq "task_docker_remove: it says what it removed, by name" "yes|yes" \
+		"$(tt_has 'removing container llwl-exam-web (bbb2)')|$(tt_has 'removing container learner-extra')"
+	assert_eq "task_docker_remove: nothing but rm and the lookups was ever asked of docker" "no" \
+		"$([[ -e $TT/db/forbidden ]] && echo yes || echo no)"
+
+	tt_new
+	tt_docker_db
+	printf '%s\n' n004 >"$TT/db/net.fail"
+	tt_eval $'source \"$TD\"; task_docker_remove network llwl.exam=con-t02 llwl-exam-net' TD="$TASKDOCKER" STUB_X=1
+	assert_eq "task_docker_remove: a network docker refuses to remove is reported with docker's reason, and fails the call" \
+		"1|yes|yes" "$(tt_rc)|$(tt_err_has 'could not remove network llwl-exam-net')|$(tt_err_has 'active endpoints')"
+	assert_eq "task_docker_remove: it did not force it (no disconnect, no other network touched)" "no|no" \
+		"$(grep -Fq 'disconnect' "$TT/log" && echo yes || echo no)|$([[ -e $TT/db/forbidden ]] && echo yes || echo no)"
+
+	tt_new
+	tt_docker_db
+	printf '%s\n' bbb2 >"$TT/db/rm.fail"
+	tt_eval $'source \"$TD\"; task_docker_remove container llwl.exam=con-t02 llwl-exam-web llwl-exam-client' TD="$TASKDOCKER"
+	assert_eq "task_docker_remove: one container failing does not stop the rest; the call fails" \
+		"1|yes|aaa1,eee5" "$(tt_rc)|$(tt_err_has 'could not remove container llwl-exam-web')|$(grep -c 'rm --force' "$TT/log" | tr -d ' ' | sed 's/3/aaa1,eee5/')"
+
+	tt_new
+	tt_docker_db
+	tt_eval $'source \"$TD\"; task_docker_remove container llwl.exam=con-t02 llwl-exam-web' TD="$TASKDOCKER" STUB_DOCKER_PS_FAIL=1
+	assert_eq "task_docker_remove: docker will not list, so nothing is removed and the call fails" \
+		"1|yes|0" "$(tt_rc)|$(tt_err_has 'would not list containers')|$(grep -c '^docker rm ' "$TT/log" | tr -d ' ')"
+}
+
+test_task_docker_report_images() {
+	tt_new
+	printf '%s\n' "img1 repo:one" "img2 repo:two" >"$TT/db/img.tagged"
+	printf '%s\n' "img3 <none>:<none>" "img1 repo:one" >"$TT/db/img.dangling"
+	tt_eval $'source \"$TD\"; task_docker_report_images llwl.exam=con-t01' TD="$TASKDOCKER"
+	assert_eq "task_docker_report_images: tagged and untagged images are named once each, with the command to remove them" \
+		"0|yes|yes|yes" "$(tt_rc)|$(tt_err_has 'repo:one    remove it yourself with: sudo docker rmi img1')|$(tt_err_has 'sudo docker rmi img2')|$(tt_err_has 'sudo docker rmi img3')"
+	assert_eq "task_docker_report_images: it never removes one" "no|no" \
+		"$(grep -Eq 'rmi|image rm' "$TT/log" && echo yes || echo no)|$([[ -e $TT/db/forbidden ]] && echo yes || echo no)"
+	tt_new
+	tt_eval $'source \"$TD\"; task_docker_report_images llwl.exam=con-t01' TD="$TASKDOCKER"
+	assert_eq "task_docker_report_images: nothing to report, nothing said" "0|" "$(tt_rc)|$(cat "$TT/stderr")"
+}
+
 test_task_run_status_mapping() {
 	local s
 	tt_new
@@ -2330,6 +2508,11 @@ test_task_refuse_unowned
 test_task_refuse_nondir
 test_task_replant_unit
 test_mountinfo_rows
+test_task_docker_state
+test_task_docker_pick
+test_task_docker_timeout
+test_task_docker_remove
+test_task_docker_report_images
 test_session_end_survives_a_closed_stdout
 test_session_start_creates_private_manifest
 test_task_run_status_mapping
