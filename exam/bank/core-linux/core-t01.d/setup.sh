@@ -28,35 +28,25 @@ need_cmd useradd
 need_cmd usermod
 need_cmd chmod
 
-# claimed KIND VALUE -- did an earlier run of this task record it?
-claimed() {
-	local m
-	m=$(task_manifest_file)
-	[[ -f $m ]] && grep --quiet --line-regexp --fixed-strings -- "${EXAM_TASK_ID:-standalone} $1 $2" "$m"
-}
-
-# claim KIND VALUE -- write it down, once, before it is created.
-claim() {
-	claimed "$1" "$2" || task_manifest_add "$1" "$2"
-}
-
 # ---------------------------------------------------------------------------
 # What here is already somebody else's? Decided before anything is created.
 # ---------------------------------------------------------------------------
 
-if getent group "$GROUP" >/dev/null && ! claimed group "$GROUP"; then
+if getent group "$GROUP" >/dev/null && ! task_manifest_has group "$GROUP"; then
 	die "a group named $GROUP already exists and this task did not create it. Rename or remove it, then start the task again."
 fi
 for u in "${USERS[@]}"; do
-	if getent passwd "$u" >/dev/null && ! claimed user "$u"; then
+	if getent passwd "$u" >/dev/null && ! task_manifest_has user "$u"; then
 		die "an account named $u already exists and this task did not create it. Rename or remove it, then start the task again."
 	fi
-	# useradd would fail on a clashing private group half way through.
-	if getent group "$u" >/dev/null && ! getent passwd "$u" >/dev/null; then
+	# useradd would fail on a clashing private group half way through. One this
+	# task recorded earlier is its own (a learner deleted the account, or moved
+	# it to another primary group and deleted it), and is reused.
+	if getent group "$u" >/dev/null && ! getent passwd "$u" >/dev/null && ! task_manifest_has group "$u"; then
 		die "a group named $u already exists. Rename or remove it, then start the task again."
 	fi
 done
-if [[ -e $DIR || -L $DIR ]] && ! claimed path "$DIR"; then
+if [[ -e $DIR || -L $DIR ]] && ! task_manifest_has path "$DIR"; then
 	die "$DIR already exists and this task did not create it. Move it aside, then start the task again."
 fi
 if [[ -L $DIR ]] || { [[ -e $DIR ]] && [[ ! -d $DIR ]]; }; then
@@ -72,19 +62,22 @@ fi
 # first and the group, if userdel has not already taken it, after.
 # ---------------------------------------------------------------------------
 
-claim group "$GROUP"
+task_claim group "$GROUP"
 getent group "$GROUP" >/dev/null || groupadd -- "$GROUP"
 
 for u in "${USERS[@]}"; do
-	claim group "$u"
-	claim user "$u"
+	task_claim group "$u"
+	task_claim user "$u"
 	if getent passwd "$u" >/dev/null; then
 		# A re-plant: back to a private primary group and the team as the only
 		# supplementary one.
 		usermod --gid "$u" --groups "$GROUP" -- "$u"
 	else
+		# The private group is made with the account, unless one is left from
+		# an account this task made earlier (task_manifest_has vouched for it).
+		if getent group "$u" >/dev/null; then group_arg=(--gid "$u"); else group_arg=(--user-group); fi
 		useradd \
-			--user-group \
+			"${group_arg[@]}" \
 			--groups "$GROUP" \
 			--no-create-home \
 			--home-dir /nonexistent \
@@ -100,7 +93,7 @@ done
 # cleared by name.
 # ---------------------------------------------------------------------------
 
-claim path "$DIR"
+task_claim path "$DIR"
 [[ -d $DIR ]] || mkdir -- "$DIR"
 chown "root:$GROUP" -- "$DIR"
 chmod g-s,u=rwx,g=rwx,o= -- "$DIR"

@@ -37,30 +37,18 @@ need_cmd useradd
 need_cmd visudo
 need_cmd sudo
 
-# claimed KIND VALUE -- did an earlier run of this task record it?
-claimed() {
-	local m
-	m=$(task_manifest_file)
-	[[ -f $m ]] && grep --quiet --line-regexp --fixed-strings -- "${EXAM_TASK_ID:-standalone} $1 $2" "$m"
-}
-
-# claim KIND VALUE -- write it down, once, before it is created.
-claim() {
-	claimed "$1" "$2" || task_manifest_add "$1" "$2"
-}
-
 # ---------------------------------------------------------------------------
 # What here is already somebody else's? Decided before anything is created.
 # ---------------------------------------------------------------------------
 
-if getent passwd "$OPS" >/dev/null && ! claimed user "$OPS"; then
+if getent passwd "$OPS" >/dev/null && ! task_manifest_has user "$OPS"; then
 	die "an account named $OPS already exists and this task did not create it. Rename or remove it, then start the task again."
 fi
-if getent group "$OPS" >/dev/null && ! getent passwd "$OPS" >/dev/null; then
+if getent group "$OPS" >/dev/null && ! getent passwd "$OPS" >/dev/null && ! task_manifest_has group "$OPS"; then
 	die "a group named $OPS already exists. Rename or remove it, then start the task again."
 fi
 for p in "$UNIT_FILE" "$DROPIN"; do
-	if [[ -e $p || -L $p ]] && ! claimed path "$p"; then
+	if [[ -e $p || -L $p ]] && ! task_manifest_has path "$p"; then
 		die "$p already exists and this task did not create it. Move it aside, then start the task again."
 	fi
 done
@@ -76,11 +64,14 @@ fi
 # The account's own group is recorded first, so teardown (which walks the
 # manifest backwards) removes the account and then, if userdel did not already,
 # the group.
-claim group "$OPS"
-claim user "$OPS"
+task_claim group "$OPS"
+task_claim user "$OPS"
 if ! getent passwd "$OPS" >/dev/null; then
+	# The private group is made with the account, unless one is left from an
+	# account this task made earlier (task_manifest_has vouched for it).
+	if getent group "$OPS" >/dev/null; then group_arg=(--gid "$OPS"); else group_arg=(--user-group); fi
 	useradd \
-		--user-group \
+		"${group_arg[@]}" \
 		--no-create-home \
 		--home-dir /nonexistent \
 		--shell /usr/sbin/nologin \
@@ -88,7 +79,7 @@ if ! getent passwd "$OPS" >/dev/null; then
 		-- "$OPS"
 fi
 
-claim path "$UNIT_FILE"
+task_claim path "$UNIT_FILE"
 rm -f -- "$UNIT_FILE"
 cat >"$UNIT_FILE" <<'UNITFILE'
 [Unit]
@@ -101,7 +92,7 @@ Restart=no
 UNITFILE
 chown root:root -- "$UNIT_FILE"
 chmod 0644 -- "$UNIT_FILE"
-claim unit "$UNIT"
+task_claim unit "$UNIT"
 systemctl daemon-reload
 systemctl restart -- "$UNIT"
 
@@ -111,7 +102,7 @@ systemctl restart -- "$UNIT"
 # sudo wants. Removed first, so that a symlink left there is not written through.
 # ---------------------------------------------------------------------------
 
-claim path "$DROPIN"
+task_claim path "$DROPIN"
 rm -f -- "$DROPIN"
 (
 	umask 0277

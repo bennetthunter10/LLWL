@@ -23,17 +23,14 @@ need_root
 
 # Asked before the standard teardown, which rewrites the manifest.
 owned=no
-m=$(task_manifest_file)
-if [[ -f $m ]] && grep --quiet --line-regexp --fixed-strings -- "${EXAM_TASK_ID:-standalone} path $DROPIN" "$m"; then
-	owned=yes
-fi
+if task_manifest_has path "$DROPIN"; then owned=yes; fi
 
 rc=0
 task_teardown_standard || rc=$?
 
 if [[ $owned == yes ]]; then
 	for f in "$DROPIN"*; do
-		[[ -e $f || -L $f ]] || continue
+		[[ -f $f || -L $f ]] || continue
 		if task_path_allowed "$f" && task_parent_is_real "$f"; then
 			info "removing $f (a sudoers file left beside the task's own)"
 			rm -f -- "$f"

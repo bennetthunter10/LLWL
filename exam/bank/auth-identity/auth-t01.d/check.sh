@@ -45,10 +45,10 @@ if ! user_exists "$OPS"; then
 	finish || exit 1
 fi
 
-if sudo -n test -s "$DROPIN" 2>/dev/null; then
+if sudo -n grep -Eq '^[[:space:]]*[^#[:space:]]' "$DROPIN" 2>/dev/null; then
 	pass "the rule is still in $DROPIN"
 else
-	fail "$DROPIN is missing or empty; the rule belongs there"
+	fail "$DROPIN is missing or has no rule in it (only blank lines and comments); the rule belongs there"
 fi
 
 # --- what it may do ----------------------------------------------------------

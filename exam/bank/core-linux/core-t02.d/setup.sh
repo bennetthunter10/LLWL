@@ -35,24 +35,12 @@ need_cmd systemctl
 need_cmd head
 need_cmd stat
 
-# claimed KIND VALUE -- did an earlier run of this task record it?
-claimed() {
-	local m
-	m=$(task_manifest_file)
-	[[ -f $m ]] && grep --quiet --line-regexp --fixed-strings -- "${EXAM_TASK_ID:-standalone} $1 $2" "$m"
-}
-
-# claim KIND VALUE -- write it down, once, before it is created.
-claim() {
-	claimed "$1" "$2" || task_manifest_add "$1" "$2"
-}
-
 # ---------------------------------------------------------------------------
 # What here is already somebody else's? Decided before anything is created.
 # ---------------------------------------------------------------------------
 
 for p in "$SPOOL" "$UNIT_FILE" "$DROPIN_DIR"; do
-	if [[ -e $p || -L $p ]] && ! claimed path "$p"; then
+	if [[ -e $p || -L $p ]] && ! task_manifest_has path "$p"; then
 		die "$p already exists and this task did not create it. Move it aside, then start the task again."
 	fi
 done
@@ -70,7 +58,7 @@ fi
 # the directory.
 # ---------------------------------------------------------------------------
 
-claim path "$SPOOL"
+task_claim path "$SPOOL"
 [[ -d $SPOOL ]] || mkdir -- "$SPOOL"
 chmod 0755 -- "$SPOOL"
 
@@ -91,8 +79,8 @@ COLLECTOR
 chown root:root -- "$SCRIPT"
 chmod 0755 -- "$SCRIPT"
 
-claim path "$UNIT_FILE"
-claim path "$DROPIN_DIR"
+task_claim path "$UNIT_FILE"
+task_claim path "$DROPIN_DIR"
 rm -f -- "$UNIT_FILE"
 cat >"$UNIT_FILE" <<UNITFILE
 [Unit]
@@ -105,7 +93,7 @@ Restart=no
 UNITFILE
 chown root:root -- "$UNIT_FILE"
 chmod 0644 -- "$UNIT_FILE"
-claim unit "$UNIT"
+task_claim unit "$UNIT"
 systemctl daemon-reload
 
 # ---------------------------------------------------------------------------

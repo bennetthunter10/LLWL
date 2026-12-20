@@ -101,7 +101,9 @@ try_pair "$U2" "$U1"
 
 # --- everyone else -----------------------------------------------------------
 
-if can_user_create "$OUTSIDER" "$DIR" || can_user_write "$OUTSIDER" "$DIR"; then
+if ! user_exists "$OUTSIDER"; then
+	fail "the account $OUTSIDER used to test outsiders is missing, so nothing outside the team can be tried"
+elif can_user_create "$OUTSIDER" "$DIR" || can_user_write "$OUTSIDER" "$DIR"; then
 	fail "$OUTSIDER, who is not in $GROUP, can write to $DIR"
 else
 	pass "$OUTSIDER, who is not in $GROUP, cannot write to $DIR"
