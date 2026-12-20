@@ -2637,6 +2637,143 @@ test_net02_nfs_active_units() {
 }
 
 # ---------------------------------------------------------------------------
+# The two functions that rewrite system files: sto-t01's fstab_rewrite (with
+# fstab_is_ours) and net-t02's strip_share_lines, on temporary files. The parts
+# of fstab_rewrite past its first two refusals need GNU chown/chmod
+# --reference, GNU diff and findmnt, so they run on Linux only.
+# ---------------------------------------------------------------------------
+
+STO01_LIB=$HERE/../exam/bank/storage/sto-t01.d/lib.sh
+
+# tt_lib LIB [VAR=value ...] -- run $T_CODE with task-common.sh and LIB loaded,
+# from $TT/cwd. Output, errors and status as tt_eval.
+tt_lib() {
+	local lib=$1 rc=0
+	shift
+	mkdir -p "$TT/cwd"
+	(cd "$TT/cwd" && env "$@" "$BASH" -c $'set -euo pipefail; source "$1"; source "$2"; eval "$3"' \
+		_ "$TASKCOMMON" "$lib" "$T_CODE") >"$TT/stdout" 2>"$TT/stderr" || rc=$?
+	printf '%s\n' "$rc" >"$TT/rc"
+}
+
+tt_same() { if cmp -s "$1" "$2"; then echo same; else echo differs; fi; }
+
+test_sto01_fstab_is_ours() {
+	tt_new
+	cat >"$TT/lines" <<'LINES'
+# llwl-exam sto-t01: archive disk, listed before the disk is installed
+UUID=4c0ffee0-1111-4a2b-8c3d-5e6f7a8b9c0d /mnt/llwl-exam-archive ext4 defaults 0 2
+UUID=4c0ffee0-1111-4a2b-8c3d-5e6f7a8b9c0d /mnt/elsewhere ext4 defaults 0 2
+  /dev/sdb1   /mnt/llwl-exam-archive  ext4 defaults,nofail 0 0
+#UUID=4c0ffee0-1111-4a2b-8c3d-5e6f7a8b9c0d /mnt/llwl-exam-archive ext4 defaults 0 2
+# # UUID=4c0ffee0-1111-4a2b-8c3d-5e6f7a8b9c0d /mnt/llwl-exam-archive
+# notes: /mnt/llwl-exam-archive is the archive disk
+#/dev/sdb1 /mnt/llwl-exam-archive ext4 defaults 0 2
+UUID=aaaa-bbbb / ext4 defaults 0 1
+/swap.img none swap sw 0 0
+
+LINES
+	T_CODE=$'while IFS= read -r l; do if fstab_is_ours "$l"; then printf y; else printf n; fi; done <"$T_LINES"' \
+		tt_lib "$STO01_LIB" T_LINES="$TT/lines"
+	assert_eq "fstab_is_ours: marker, planted line, its device elsewhere, its mount point edited, commented copies of the device: ours; a comment naming the directory, other entries, blank: not" \
+		"0|yyyyyynnnnn" "$(tt_rc)|$(cat "$TT/stdout")"
+}
+
+test_sto01_fstab_rewrite_refusals() {
+	tt_new
+	printf 'UUID=aaaa / ext4 defaults 0 1\n' >"$TT/real"
+	ln -s "$TT/real" "$TT/fstab"
+	T_CODE=$'rc=0; fstab_rewrite "$T_F" "$T_F.bak" "$T_F.tmp" "$MARKER" "$LINE" || rc=$?; echo "rc=$rc"' \
+		tt_lib "$STO01_LIB" T_F="$TT/fstab"
+	assert_eq "fstab_rewrite: a symlinked fstab is refused and its target untouched" \
+		"rc=1|yes|UUID=aaaa / ext4 defaults 0 1|no" \
+		"$(cat "$TT/stdout")|$(tt_err_has 'not a plain file')|$(cat "$TT/real")|$(tt_exists "$TT/fstab.tmp")"
+	rm "$TT/fstab"
+	printf 'UUID=aaaa / ext4 defaults 0 1' >"$TT/fstab"
+	cp "$TT/fstab" "$TT/orig"
+	T_CODE=$'rc=0; fstab_rewrite "$T_F" "$T_F.bak" "$T_F.tmp" "$MARKER" "$LINE" || rc=$?; echo "rc=$rc"' \
+		tt_lib "$STO01_LIB" T_F="$TT/fstab"
+	assert_eq "fstab_rewrite: a file with no newline at the end is refused, unchanged, no temporary file" \
+		"rc=1|yes|same|no" "$(cat "$TT/stdout")|$(tt_err_has 'does not end with a newline')|$(tt_same "$TT/fstab" "$TT/orig")|$(tt_exists "$TT/fstab.tmp")"
+}
+
+test_sto01_fstab_rewrite_linux() {
+	local f o mark line
+	if [[ $(uname -s) != Linux ]] || ! command -v findmnt >/dev/null 2>&1; then
+		skip "fstab_rewrite plant/teardown/refusal cases: Linux only (GNU chown --reference, GNU diff, findmnt)"
+		return 0
+	fi
+	tt_new
+	f=$TT/fstab
+	o=$TT/orig
+	mark='# llwl-exam sto-t01: archive disk, listed before the disk is installed'
+	line='UUID=4c0ffee0-1111-4a2b-8c3d-5e6f7a8b9c0d /mnt/llwl-exam-archive ext4 defaults 0 2'
+	printf '%s\n' '# /etc/fstab: static file system information.' 'LABEL=root / ext4 defaults 0 1' '/swap.img none swap sw 0 0' >"$o"
+	cp "$o" "$f"
+	chmod 640 "$f"
+	ln "$f" "$TT/before"
+	T_CODE=$'rc=0; fstab_rewrite "$T_F" "$T_F.bak" "$T_F.tmp" "$MARKER" "$LINE" || rc=$?; echo "rc=$rc"' \
+		tt_lib "$STO01_LIB" T_F="$f"
+	assert_eq "fstab_rewrite plant: rc 0, the two lines appended, the old file is the backup, renamed into place (new inode), same mode and owner, no temporary file" \
+		"rc=0|$(cat "$o")"$'\n'"$mark"$'\n'"$line|same|yes|$(stat -c '%a %U %G' "$o" | sed 's/^[0-9]*/640/')|no" \
+		"$(cat "$TT/stdout")|$(cat "$f")|$(tt_same "$f.bak" "$o")|$([[ ! $f -ef $TT/before ]] && echo yes || echo no)|$(stat -c '%a %U %G' "$f")|$(tt_exists "$f.tmp")"
+	T_CODE=$'rc=0; fstab_rewrite "$T_F" "$T_F.bak" "$T_F.tmp" || rc=$?; echo "rc=$rc"' tt_lib "$STO01_LIB" T_F="$f"
+	assert_eq "fstab_rewrite teardown after plant: the file is byte for byte what it was" \
+		"rc=0|same" "$(cat "$TT/stdout")|$(tt_same "$f" "$o")"
+	{
+		cat "$o"
+		printf '%s\n' "$mark" 'UUID=4c0ffee0-1111-4a2b-8c3d-5e6f7a8b9c0d /mnt/llwl-exam-archive ext4 defaults,nofail 0 2' \
+			"#$line" '# notes: /mnt/llwl-exam-archive is the archive disk'
+	} >"$f"
+	T_CODE=$'rc=0; fstab_rewrite "$T_F" "$T_F.bak" "$T_F.tmp" || rc=$?; echo "rc=$rc"' tt_lib "$STO01_LIB" T_F="$f"
+	assert_eq "fstab_rewrite teardown after the learner edited the line and kept a commented copy: those go, a comment that only names the directory stays" \
+		"rc=0|$(cat "$o")"$'\n''# notes: /mnt/llwl-exam-archive is the archive disk' "$(cat "$TT/stdout")|$(cat "$f")"
+	{
+		cat "$o"
+		printf '%s\n' "$mark" "$line" "#$line" "##$line" "# $line"
+	} >"$f"
+	cp "$f" "$TT/five"
+	T_CODE=$'rc=0; fstab_rewrite "$T_F" "$T_F.bak" "$T_F.tmp" || rc=$?; echo "rc=$rc"' tt_lib "$STO01_LIB" T_F="$f"
+	assert_eq "fstab_rewrite: five lines that look like the task's are refused, the file unchanged, no temporary file" \
+		"rc=1|yes|same|no" "$(cat "$TT/stdout")|$(tt_err_has 'more than it ever writes')|$(tt_same "$f" "$TT/five")|$(tt_exists "$f.tmp")"
+	cp "$o" "$f"
+	T_CODE=$'rc=0; fstab_rewrite "$T_F" "$T_F.bak" "$T_F.tmp" "$LINE"$\'\\n\'"$LINE" || rc=$?; echo "rc=$rc"' tt_lib "$STO01_LIB" T_F="$f"
+	assert_eq "fstab_rewrite: a new file with more lines than expected is refused, the file unchanged" \
+		"rc=1|yes|same|no" "$(cat "$TT/stdout")|$(tt_err_has 'not the 4 expected')|$(tt_same "$f" "$o")|$(tt_exists "$f.tmp")"
+}
+
+test_net02_strip_share_lines() {
+	local f
+	tt_new
+	f=$TT/exports
+	printf '%s\n' '/srv/other 10.0.0.0/8(ro)' '/srv/llwl-exam-share 127.0.0.1(ro)' '  /srv/llwl-exam-share/ *(rw)' \
+		'/srv/llwl-exam-share-two 10.0.0.1(ro)' '# /srv/llwl-exam-share was here' >"$f"
+	chmod 640 "$f"
+	ln "$f" "$TT/before"
+	T_CODE=$'EXPORTS_NEW=$T_F.new; rc=0; strip_share_lines "$T_F" || rc=$?; echo "rc=$rc"' tt_lib "$NET02_LIB" T_F="$f"
+	assert_eq "strip_share_lines: only the share's lines go (with or without a slash, indented); a longer name and a comment stay" \
+		"rc=0|/srv/other 10.0.0.0/8(ro)|/srv/llwl-exam-share-two 10.0.0.1(ro)|# /srv/llwl-exam-share was here" \
+		"$(cat "$TT/stdout")|$(tr '\n' '|' <"$f" | sed 's/|$//')"
+	assert_eq "strip_share_lines: renamed into place (new inode), same mode, nothing left at EXPORTS_NEW" \
+		"yes|1|no" "$([[ ! $f -ef $TT/before ]] && echo yes || echo no)|$(find "$f" -maxdepth 0 -perm 640 | wc -l | tr -d ' ')|$(tt_exists "$f.new")"
+	if [[ $(uname -s) == Linux ]]; then
+		assert_eq "strip_share_lines: same owner and group" "$(stat -c '%U %G' "$TT/before")" "$(stat -c '%U %G' "$f")"
+	else
+		skip "strip_share_lines owner check: Linux only (stat -c)"
+	fi
+	printf '%s\n' $'/srv/llwl-exam-share 127.0.0.1(ro) \\' '    10.0.0.1(ro)' '/srv/other *(ro)' >"$f"
+	cp "$f" "$TT/orig"
+	T_CODE=$'EXPORTS_NEW=$T_F.new; rc=0; strip_share_lines "$T_F" || rc=$?; echo "rc=$rc"' tt_lib "$NET02_LIB" T_F="$f"
+	assert_eq "strip_share_lines: a share line that continues onto the next is refused, the file unchanged" \
+		"rc=1|same|no" "$(cat "$TT/stdout")|$(tt_same "$f" "$TT/orig")|$(tt_exists "$f.new")"
+	rm "$f"
+	ln -s "$TT/orig" "$f"
+	T_CODE=$'EXPORTS_NEW=$T_F.new; rc=0; strip_share_lines "$T_F" || rc=$?; echo "rc=$rc"' tt_lib "$NET02_LIB" T_F="$f"
+	assert_eq "strip_share_lines: a symlink is refused and its target untouched" \
+		"rc=1|yes|$(head -1 "$TT/orig")" "$(cat "$TT/stdout")|$([[ -L $f ]] && echo yes || echo no)|$(head -1 "$TT/orig")"
+}
+
+# ---------------------------------------------------------------------------
 # Recovering what an exam that never finished left behind (task_recover_stale,
 # exam.sh cleanup). A dead session is one whose pid no longer runs.
 # ---------------------------------------------------------------------------
@@ -2925,6 +3062,10 @@ test_non_ascii_paths_refused
 test_run_int_during_final_teardown_is_ignored
 test_net02_config_scan
 test_net02_nfs_active_units
+test_net02_strip_share_lines
+test_sto01_fstab_is_ours
+test_sto01_fstab_rewrite_refusals
+test_sto01_fstab_rewrite_linux
 test_run_task_finish_after_verdict
 test_task_finish_tears_down_now
 test_recover_stale_dead_session
