@@ -147,6 +147,10 @@ SELFTEST_CATALOGUE=(
 	'leak-task|after-teardown|leave a file in the exam task state directory, /var/lib/llwl-exam/selftest-leak, the way a task whose teardown forgets part of its manifest does. Only the leftover sweep can see it: the task runtime removes its own manifest and state directory, so nothing is expected to remain there'
 	'leak-sysctl|after-teardown|change vm.swappiness to a value it did not have, the way an exam task whose teardown forgets to put a kernel setting back does. It is kernel state, not a file, so no path glob and no name database can see it; only the swappiness source can. The value is put back on every path'
 	'leak-sysctl-file|after-teardown|leave a comment-only file in /etc/sysctl.d named llwl-selftest.conf, the way a task whose teardown forgets the sysctl drop-in it was given. It sets nothing; only the leftover sweep can see it'
+	'leak-fstab|after-teardown|append a comment line to /etc/fstab, the way an exam task whose teardown forgets to take its line out of it does. /etc/fstab is one file and no path glob can see a change inside it; only the fstab source can'
+	'leak-mntdir|after-teardown|leave an empty directory /mnt/llwl-selftest-dir, the way a task whose teardown forgets its mount point does. Only the leftover sweep can see it'
+	'leak-exportfile|after-teardown|leave a comment-only file in /etc/exports.d named llwl-selftest.exports, the way a task whose teardown forgets its export drop-in does. It exports nothing, so the export source cannot see it; only the leftover sweep can'
+	'leak-listener|after-teardown|leave a process listening on 127.0.0.1:18999 that no systemd unit owns, the way a task whose teardown forgets a helper it started does. The unit source cannot see a process, and no file is left; only the listen source can'
 	'widen-group|after-teardown|add an existing account to an existing group, which creates no file anywhere and shows up only as a changed member roster'
 )
 
@@ -220,6 +224,15 @@ selftest_cleanup() {
 		VM_ROOT sysctl -w "vm.swappiness=$SELFTEST_SWAPPINESS_WAS" >/dev/null 2>&1 || true
 	fi
 	VM_ROOT rm -f /etc/sysctl.d/llwl-selftest.conf >/dev/null 2>&1 || true
+	# Only the one line the fstab sabotage appended, matched whole; cat into
+	# the file rather than mv over it, so its owner and mode are untouched.
+	VM_ROOT bash -c 'if grep -qxF "# llwl-selftest leftover line" /etc/fstab; then grep -vxF "# llwl-selftest leftover line" /etc/fstab >/run/llwl-selftest-fstab.new && cat /run/llwl-selftest-fstab.new >/etc/fstab; rm -f /run/llwl-selftest-fstab.new; fi' >/dev/null 2>&1 || true
+	VM_ROOT rmdir /mnt/llwl-selftest-dir >/dev/null 2>&1 || true
+	VM_ROOT rm -f /etc/exports.d/llwl-selftest.exports >/dev/null 2>&1 || true
+	VM_ROOT rmdir /etc/exports.d >/dev/null 2>&1 || true
+	# The listener by the pid it wrote down, and only if that pid is still a
+	# python3 (a recycled pid must not be killed).
+	VM_ROOT bash -c 'if [[ -f /run/llwl-selftest-listener.pid ]]; then pid=$(cat /run/llwl-selftest-listener.pid); if [[ $(cat /proc/$pid/comm 2>/dev/null) == python3 ]]; then kill "$pid"; fi; rm -f /run/llwl-selftest-listener.pid; fi' >/dev/null 2>&1 || true
 	# The one file, then rmdir and never rm -rf: a directory with anything
 	# else in it is somebody's state and stays.
 	VM_ROOT rm -f /var/lib/llwl-exam/selftest-leak >/dev/null 2>&1 || true
@@ -345,6 +358,25 @@ fire_sabotage() {
 		# the glob and not a task's own name.
 		VM_ROOT bash -c 'printf "# llwl selftest marker, sets nothing\n" >/etc/sysctl.d/llwl-selftest.conf'
 		;;
+	leak-fstab)
+		# One comment line, so that the machine still boots if anything goes
+		# wrong. Removed again by its exact text in selftest_cleanup.
+		VM_ROOT bash -c 'printf "# llwl-selftest leftover line\n" >>/etc/fstab'
+		;;
+	leak-mntdir)
+		VM_ROOT mkdir -p /mnt/llwl-selftest-dir
+		;;
+	leak-exportfile)
+		VM_ROOT mkdir -p /etc/exports.d
+		VM_ROOT bash -c 'printf "# llwl selftest marker, exports nothing\n" >/etc/exports.d/llwl-selftest.exports'
+		;;
+	leak-listener)
+		# Detached with setsid and its own pid written down, so that the cleanup
+		# stops exactly this process and nothing else. Port 18999 is inside the
+		# 18000-18999 range the listen source reads and outside any task's port.
+		VM_ROOT bash -c 'setsid nohup python3 -c "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", 18999)); s.listen(1); time.sleep(3600)" >/dev/null 2>&1 </dev/null & echo $! >/run/llwl-selftest-listener.pid'
+		sleep 1
+		;;
 	widen-group)
 		# games, not sudo or docker. The mechanism being tested is "an account
 		# joined a group that already existed", and it is identical whichever
@@ -461,6 +493,19 @@ SOURCES=(
 	# for the machine's shell to expand (see sudoersd above). Fail mode: it was
 	# watched reaching this source as a NOTE (leak-sysctl, exit 1) first.
 	'swappiness|fail|sed "s/^/vm.swappiness=/" /proc/sys/vm/swappiness'
+	# The whole of /etc/fstab: a hash of it, then every line. One file that every
+	# boot reads, so a task that edits it must give it back byte for byte, and no
+	# path glob can see a change inside a file. The hash catches a change that
+	# only removes or reorders lines, which a set difference of lines cannot.
+	# No dollar anywhere (see sudoersd above). Fail mode: leak-fstab was watched
+	# reaching this source as a NOTE (exit 1, SELFTEST FAIL) first.
+	'fstab|fail|{ sha256sum /etc/fstab | cut -d" " -f1 | sed "s/^/sha256 /"; sed "s/^/line /" /etc/fstab; } 2>/dev/null'
+	# What listens on loopback in the range exam tasks use for their services,
+	# 18000-18999. A process that outlives its unit leaves no file and no unit
+	# name, so neither the leftover sweep nor the unit source can see it. Fail
+	# mode: leak-listener was watched reaching this source as a NOTE (exit 1,
+	# SELFTEST FAIL) first.
+	'listen|fail|ss -Hltn 2>/dev/null | tr -s " " | cut -d" " -f4 | grep -x -E "127[.]0[.]0[.]1:18[0-9]{3}" | sort'
 	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
 	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
 	# the middle of the unit name. The cut runs before the grep so the match
@@ -596,6 +641,12 @@ LEFTOVER_GLOBS=(
 	# llwl-exam-*, so this is as narrow as the allow-list makes it). A name
 	# can start with a priority number, so the glob has no anchor at the start.
 	'/etc/sysctl.d/*llwl*'
+	# An exam task's mount point is a directory it made under /mnt and names
+	# llwl-exam-*; a lab's would be llwl-*. Neither is under /srv.
+	'/mnt/llwl*'
+	# An NFS export drop-in (and the temporary copy of /etc/fstab a task builds
+	# beside the real one is already covered by /etc/llwl*).
+	'/etc/exports.d/*llwl*'
 )
 
 # Hand-maintained, and meant to shrink. Each line is a kind of state a lab

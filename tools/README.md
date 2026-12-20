@@ -137,6 +137,22 @@ Two more are for exam tasks that touch the kernel or `/etc/sysctl.d`:
 - `leak-sysctl-file` leaves a comment-only `/etc/sysctl.d/llwl-selftest.conf`. It was watched going
   blind (exit 1) with `/etc/sysctl.d/*llwl*` removed from `LEFTOVER_GLOBS`, and caught with it.
 
+Four more are for the storage and networking exam tasks. Each was watched going blind first, then
+caught:
+
+- `leak-fstab` appends a comment line to `/etc/fstab`. The `fstab` source (enforced) lists the file's
+  hash and lines. It was watched blind in note mode (exit 1, `SELFTEST FAIL`) and caught once
+  promoted to `fail`. The cleanup removes only that exact line.
+- `leak-mntdir` leaves `/mnt/llwl-selftest-dir`. It went blind (exit 1) with `/mnt/llwl*` removed from
+  `LEFTOVER_GLOBS`, and was caught with it.
+- `leak-exportfile` leaves a comment-only `/etc/exports.d/llwl-selftest.exports` (and the directory,
+  which the cleanup removes). It went blind with `/etc/exports.d/*llwl*` removed from
+  `LEFTOVER_GLOBS`, and was caught with it.
+- `leak-listener` leaves a detached python3 listener on `127.0.0.1:18999`. The `listen` source
+  (enforced) lists loopback listeners on ports 18000-18999. It was watched blind in note mode and
+  caught once promoted to `fail`. The cleanup kills only the pid it wrote, and only if that is
+  still python3.
+
 Run `LLWL_SELFTEST=list tools/vmtest.sh lab1` (or any unknown name) to see the catalogue. **A new
 assertion is not finished until a sabotage has been seen defeating it and then caught by it.**
 
