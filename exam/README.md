@@ -144,9 +144,9 @@ thing **works**, so there is no number to edit your way past it. What it touches
   still run as you. The runner **refuses to run as root**: never use `sudo exam/exam.sh`.
 
 If the machine died mid-exam (a crash, power lost, `kill -9`, or the terminal closed while teardown
-waited for your password), the next exam cleans up first: it says `An exam that did not finish
-(session N) left <tasks> set up; cleaning that up first.` and tears those tasks down. To do just that
-step, run:
+waited for your password), the next exam cleans up when it reaches its first hands-on task: it says
+`An exam that did not finish (session N) left <tasks> set up; cleaning that up first.` and tears
+those tasks down. To do just that step, run:
 
 ```bash
 exam/exam.sh cleanup        # as your normal user, like the exam

@@ -87,11 +87,15 @@ _task_as_root() {
 }
 
 # _task_stale_manifests -- the session manifests in the state directory that
-# are not this shell's, one path per line. Listed as the user: the directory is
-# root's but readable by everyone.
+# are not this shell's, one path per line. Listed as the user (the directory is
+# root's but readable by everyone), or as root if it cannot be read.
 _task_stale_manifests() {
 	local m
 	[[ -d $EXAM_STATE_DIR ]] || return 0
+	if [[ ! -r $EXAM_STATE_DIR || ! -x $EXAM_STATE_DIR ]]; then
+		_task_priv find "$EXAM_STATE_DIR" -maxdepth 1 -name 'session-*.manifest' ! -name "session-$$.manifest" 2>/dev/null || true
+		return 0
+	fi
 	for m in "$EXAM_STATE_DIR"/session-*.manifest; do
 		[[ -e $m || -L $m ]] || continue
 		[[ $m != "$EXAM_STATE_DIR/session-$$.manifest" ]] || continue
@@ -185,10 +189,11 @@ _task_stale_help() {
 	warn "its manifest stays at $1. Run exam/exam.sh cleanup to try again, or see \"If the machine died mid-exam\" in exam/README.md for doing it by hand."
 }
 
-# _task_manifest_make MANIFEST -- make the state directory and MANIFEST in it,
-# as root, mode 600, keeping what is already in a manifest that is there.
+# _task_manifest_make MANIFEST -- make the state directory (readable by all, so
+# the runner can see which sessions are there) and MANIFEST in it, as root, mode
+# 600, keeping what is already in a manifest that is there.
 _task_manifest_make() {
-	_task_priv bash -c 'umask 077; mkdir -p -- "$1" && : >>"$2" && chmod 600 "$2"' _ "$EXAM_STATE_DIR" "$1"
+	_task_priv bash -c 'mkdir -p -- "$1" && (umask 077 && : >>"$2") && chmod 600 "$2"' _ "$EXAM_STATE_DIR" "$1"
 }
 
 # task_session_start -- clean up after any earlier exam that never finished,

@@ -2134,6 +2134,8 @@ test_session_start_creates_private_manifest() {
 		"0|yes|yes" "$(tt_rc)|$([[ $m == "$s"/session-*.manifest ]] && echo yes || echo no)|$(tt_exists "$m")"
 	assert_eq "session start: the manifest is empty and mode 600" \
 		"0|1" "$(wc -c <"$m" | tr -d ' ')|$(find "$m" -maxdepth 0 -perm 600 | wc -l | tr -d ' ')"
+	assert_eq "session start: the state dir itself is not private (others can list the sessions in it)" \
+		"1" "$(find "$s" -maxdepth 0 -perm -005 | wc -l | tr -d ' ')"
 	: >"$TT/afile"
 	tt_eval 'task_session_start' EXAM_STATE_DIR="$TT/afile/llwl-exam-state"
 	assert_eq "session start: fails (non-zero, a message) when the state dir cannot be made" \
@@ -2884,11 +2886,17 @@ test_recover_stale_leaves_live_and_own_sessions() {
 	lpid=$!
 	tt_stale_mf "$s" "$lpid" "a path $s/a"
 	tt_eval $'rc=0; task_recover_stale || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank"
-	kill "$lpid" 2>/dev/null || true
-	wait "$lpid" 2>/dev/null || true
 	assert_eq "recover: a session whose pid still runs is left alone, with a note" \
 		"rc=0|0|yes|yes|yes" \
 		"$(grep '^rc=' "$TT/stdout")|$(grep -c '^teardown' "$TT/log" || true)|$(tt_exists "$s/a")|$(tt_exists "$s/session-$lpid.manifest")|$(tt_has 'still running')"
+	# Root's directory, made unreadable to the user (here, by its owner).
+	chmod 300 "$s"
+	tt_eval $'rc=0; task_recover_stale || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank" RUN_PRIV="$TSTUB/fakepriv"
+	chmod 755 "$s"
+	assert_eq "recover: a state dir the user cannot read is listed through RUN_PRIV" \
+		"rc=0|yes" "$(grep '^rc=' "$TT/stdout")|$(grep -q '^priv find' "$TT/log" && echo yes || echo no)"
+	kill "$lpid" 2>/dev/null || true
+	wait "$lpid" 2>/dev/null || true
 	rm -f "$s/session-$lpid.manifest"
 	tt_eval $'printf "a path %s\\n" "$EXAM_STATE_DIR/a" >"$EXAM_STATE_DIR/session-$$.manifest"
 chmod 600 "$EXAM_STATE_DIR/session-$$.manifest"
