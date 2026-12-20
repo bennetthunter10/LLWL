@@ -306,7 +306,11 @@ on_int() {
 }
 
 # cleanup -- on every exit path. The task session ends once, and only if it began.
+# From here on INT, TERM and HUP are ignored, by this shell and by the teardowns
+# it starts (an ignored signal stays ignored in a child): a Ctrl-C now would kill
+# a teardown half way and leave the rest of them unrun.
 cleanup() {
+	trap '' INT TERM HUP
 	if ((TASK_STARTED && !TASK_ENDED)); then
 		TASK_ENDED=1
 		task_session_end || true

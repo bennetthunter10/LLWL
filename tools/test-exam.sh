@@ -2460,6 +2460,42 @@ test_run_sigint_while_check_is_running() {
 		"$(grep -c '^setup' "$TT/log" || true)|$(grep -c '^check' "$TT/log" || true)|$(grep -c '^teardown' "$TT/log" || true)|$(tt_exists "$TT/state")"
 }
 
+# Ctrl-C while the end-of-exam teardown runs must not cut it short: the runner
+# ignores INT from the moment cleanup starts, and so does what it runs. The stub
+# session end sleeps in a child process, as a real teardown runs sudo.
+test_run_int_during_final_teardown_is_ignored() {
+	local lib=$TMP/stub-task-slow.sh pid tries rc=0
+	cat >"$lib" <<'STUB'
+task_session_start() { printf 'start\n' >>"$STUB_LOG"; }
+task_session_end() {
+	printf 'end\n' >>"$STUB_LOG"
+	sleep 2
+	printf 'end-done\n' >>"$STUB_LOG"
+}
+task_run() { return 0; }
+STUB
+	: >"$STUB_LOG"
+	RUN_N=$((RUN_N + 1))
+	RES=$TMP/run-$RUN_N
+	(
+		set -m
+		env EXAM_BANK="$BANK" EXAM_RESULTS="$RES" EXAM_UNAME=Linux EXAM_TASK_LIB="$lib" STUB_LOG="$STUB_LOG" \
+			"$BASH" "$EXAMSH" --topics alpha --type task --seed 1 </dev/null >"$TMP/slow.out" 2>&1 &
+		pid=$!
+		tries=0
+		while ! grep -qx end "$STUB_LOG" 2>/dev/null; do
+			tries=$((tries + 1))
+			if ((tries > 100)) || ! kill -0 "$pid" 2>/dev/null; then break; fi
+			sleep 0.1
+		done
+		kill -INT -- "-$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || rc=$?
+		printf '%s\n' "$rc" >"$TMP/slow.rc"
+	) 2>/dev/null
+	assert_eq "INT to the process group during the final teardown: it still runs to the end, exit 0" \
+		"start|end|end-done|0" "$(tr '\n' '|' <"$STUB_LOG" | sed 's/|$//')|$(cat "$TMP/slow.rc")"
+}
+
 # ---------------------------------------------------------------------------
 # Recovering what an exam that never finished left behind (task_recover_stale,
 # exam.sh cleanup). A dead session is one whose pid no longer runs.
@@ -2746,6 +2782,7 @@ test_teardown_standard_user_home_gate_symlinks_and_slashes
 test_manifest_ownership_and_mode_checked
 test_session_start_refuses_untrusted_existing_manifest
 test_non_ascii_paths_refused
+test_run_int_during_final_teardown_is_ignored
 test_recover_stale_dead_session
 test_recover_stale_leaves_live_and_own_sessions
 test_recover_stale_refuses_untrusted_and_unknown
