@@ -5,6 +5,7 @@
 # teardown ask the same questions about what is exported and to whom.
 
 SHARE=/srv/llwl-exam-share
+EXPORTS_MAIN=/etc/exports
 EXPORTS_DIR=/etc/exports.d
 EXPORT_FILE=$EXPORTS_DIR/llwl-exam-share.exports
 # Where /etc/exports and the other drop-ins are rebuilt when a line is taken out
@@ -40,16 +41,24 @@ export_entries() {
 
 # _config_scan EXCLUDE -- every live export line of the files exportfs reads at
 # boot (/etc/exports and /etc/exports.d/*.exports) except the file EXCLUDE, as
-# "PATH CLIENT OPTIONS", one per client. A client written without options has none.
+# "PATH CLIENT OPTIONS", one per client. A client written without options has
+# none. A line with a path and no client at all is exported to everyone (exportfs
+# warns and reads it as "*"), so it is a row for "*".
 _config_scan() {
 	local f line path spec client opts
-	for f in /etc/exports "$EXPORTS_DIR"/*.exports; do
+	local -a specs
+	for f in "$EXPORTS_MAIN" "$EXPORTS_DIR"/*.exports; do
 		[[ -r $f && $f != "${1-}" ]] || continue
 		while IFS= read -r line || [[ -n $line ]]; do
 			line=${line%%#*}
 			read -r path line <<<"$line"
 			[[ -n $path ]] || continue
-			for spec in $line; do
+			# Split into words with read, not an unquoted $line: a "*" client
+			# must not be expanded against the current directory.
+			specs=()
+			read -r -a specs <<<"$line"
+			if ((${#specs[@]} == 0)); then specs=('*'); fi
+			for spec in "${specs[@]}"; do
 				client=${spec%%(*}
 				opts=""
 				[[ $spec != *'('* ]] || opts=${spec#*(}
@@ -75,15 +84,22 @@ foreign_live_exports() {
 	_config_scan "$EXPORT_FILE"
 }
 
-# nfs_active_units -- the NFS and RPC services, sockets and mounts that are active
-# now (starting nfs-server pulls in more than the six everybody knows: nfsdcld,
-# rpc-statd-notify, proc-fs-nfsd.mount ...), one per line. Setup writes this down
-# before it starts anything; teardown stops what has appeared since.
+# nfs_active_units -- the NFS and RPC services and sockets that are active now,
+# and the two mounts the NFS server itself uses (starting nfs-server pulls in
+# more than the six everybody knows: nfsdcld, rpc-statd-notify,
+# proc-fs-nfsd.mount ...), one per line. Setup writes this down before it starts
+# anything; teardown stops what has appeared since. Mounts only by those two
+# names: a unit such as nfs-home.mount is somebody's data, never the server's.
+# Fails (prints nothing) when systemctl cannot list the units: an empty list
+# would read as "nothing was running" and get running services stopped later.
 nfs_active_units() {
 	local unit _rest out
-	out=$(systemctl list-units --state=active --plain --no-legend --no-pager 'nfs*' 'rpc*' 'proc-fs-nfsd*' 2>/dev/null || true)
+	out=$(systemctl list-units --state=active --plain --no-legend --no-pager \
+		'nfs*' 'rpc*' proc-fs-nfsd.mount var-lib-nfs-rpc_pipefs.mount 2>/dev/null) || return 1
 	while read -r unit _rest; do
-		case $unit in *.service | *.socket | *.mount) printf '%s\n' "$unit" ;; esac
+		case $unit in
+		*.service | *.socket | proc-fs-nfsd.mount | var-lib-nfs-rpc_pipefs.mount) printf '%s\n' "$unit" ;;
+		esac
 	done <<<"$out"
 	return 0
 }
@@ -134,7 +150,7 @@ nfs_mounts_of_share() {
 # (strip_share_lines).
 foreign_config_files() {
 	local f
-	for f in /etc/exports "$EXPORTS_DIR"/*.exports; do
+	for f in "$EXPORTS_MAIN" "$EXPORTS_DIR"/*.exports; do
 		[[ -r $f && $f != "$EXPORT_FILE" ]] || continue
 		if grep -Eq "^[[:space:]]*${SHARE}/?([[:space:]]|\$)" "$f"; then
 			printf '%s\n' "$f"

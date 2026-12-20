@@ -2575,6 +2575,68 @@ task_session_end'
 }
 
 # ---------------------------------------------------------------------------
+# net-t02's lib.sh: what the exports files hold, and which NFS units run.
+# Its file names are plain variables, pointed here at temporary files; the
+# commands run from a directory with files in it, so an unquoted * would glob.
+# ---------------------------------------------------------------------------
+
+NET02_LIB=$HERE/../exam/bank/networking/net-t02.d/lib.sh
+
+# tt_net CODE -- run CODE with net-t02's lib.sh loaded, its exports files in
+# $TT/etc and a systemctl that prints $TT/units (or fails, with STUB_SC_FAIL=1).
+tt_net() {
+	local rc=0
+	mkdir -p "$TT/cwd" "$TT/netbin" "$TT/etc/exports.d"
+	: >"$TT/cwd/a-file"
+	: >"$TT/cwd/b-file"
+	cat >"$TT/netbin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+[[ -z ${STUB_SC_FAIL:-} ]] || exit 1
+cat "$STUB_UNITS" 2>/dev/null || true
+STUB
+	chmod +x "$TT/netbin/systemctl"
+	(cd "$TT/cwd" && env PATH="$TT/netbin:$PATH" STUB_UNITS="$TT/units" "$@" "$BASH" -c \
+		$'set -euo pipefail; source "$1"; EXPORTS_MAIN=$2/exports; EXPORTS_DIR=$2/exports.d; EXPORT_FILE=$EXPORTS_DIR/llwl-exam-share.exports; eval "$3"' \
+		_ "$NET02_LIB" "$TT/etc" "$T_CODE") >"$TT/stdout" 2>"$TT/stderr" || rc=$?
+	printf '%s\n' "$rc" >"$TT/rc"
+}
+
+test_net02_config_scan() {
+	tt_new
+	mkdir -p "$TT/etc/exports.d"
+	printf '%s\n' '# a comment line' '/srv/a 10.0.0.1(rw) host2   # trailing comment' '/srv/b' '/srv/c *(ro)' '/srv/d/ 127.0.0.1(ro,sync)' '' >"$TT/etc/exports"
+	printf '%s\n' '/srv/e  *' >"$TT/etc/exports.d/other.exports"
+	printf '%s\n' '/srv/llwl-exam-share 192.0.2.0/24(ro)' >"$TT/etc/exports.d/llwl-exam-share.exports"
+	T_CODE=$'_config_scan "$EXPORT_FILE"' tt_net
+	assert_eq "_config_scan: one row per client, options split off, a path-only line is * (as exportfs reads it), * never globs, the excluded file skipped" \
+		"0|/srv/a 10.0.0.1 rw|/srv/a host2 |/srv/b * |/srv/c * ro|/srv/d 127.0.0.1 ro,sync|/srv/e * " \
+		"$(tt_rc)|$(tr '\n' '|' <"$TT/stdout" | sed 's/|$//')"
+	printf '%s\n' '/srv/llwl-exam-share' >"$TT/etc/exports"
+	rm "$TT/etc/exports.d/other.exports"
+	T_CODE=$'config_entries; echo "live=$(foreign_live_exports)"' tt_net
+	assert_eq "a path-only line for the share counts as exported to everyone (config_entries, foreign_live_exports)" \
+		"0|* |192.0.2.0/24 ro|live=/srv/llwl-exam-share * " "$(tt_rc)|$(tr '\n' '|' <"$TT/stdout" | sed 's/|$//')"
+}
+
+test_net02_nfs_active_units() {
+	tt_new
+	printf '%s\n' 'nfs-server.service loaded active exited NFS server and services' \
+		'rpcbind.socket loaded active listening RPCbind Server Activation Socket' \
+		'nfs-home.mount loaded active mounted /nfs/home' \
+		'rpc-data.mount loaded active mounted /rpc/data' \
+		'proc-fs-nfsd.mount loaded active mounted NFSD configuration filesystem' \
+		'var-lib-nfs-rpc_pipefs.mount loaded active mounted RPC Pipe File System' \
+		'nfs-client.target loaded active active NFS client services' >"$TT/units"
+	T_CODE='nfs_active_units' tt_net
+	assert_eq "nfs_active_units: services and sockets, and only the two NFS mounts by name (never nfs-home.mount)" \
+		"0|nfs-server.service|rpcbind.socket|proc-fs-nfsd.mount|var-lib-nfs-rpc_pipefs.mount" \
+		"$(tt_rc)|$(tr '\n' '|' <"$TT/stdout" | sed 's/|$//')"
+	T_CODE=$'rc=0; out=$(nfs_active_units) || rc=$?; echo "rc=$rc out=$out"' tt_net STUB_SC_FAIL=1
+	assert_eq "nfs_active_units: a failing systemctl is a failure, not an empty list" \
+		"rc=1 out=" "$(cat "$TT/stdout")"
+}
+
+# ---------------------------------------------------------------------------
 # Recovering what an exam that never finished left behind (task_recover_stale,
 # exam.sh cleanup). A dead session is one whose pid no longer runs.
 # ---------------------------------------------------------------------------
@@ -2861,6 +2923,8 @@ test_manifest_ownership_and_mode_checked
 test_session_start_refuses_untrusted_existing_manifest
 test_non_ascii_paths_refused
 test_run_int_during_final_teardown_is_ignored
+test_net02_config_scan
+test_net02_nfs_active_units
 test_run_task_finish_after_verdict
 test_task_finish_tears_down_now
 test_recover_stale_dead_session

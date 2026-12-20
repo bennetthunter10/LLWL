@@ -104,7 +104,7 @@ fi
 #    this share, somebody has put it to use, and none of them is stopped.
 #    Otherwise nfs-server goes first, then the other services (rpcbind last, as
 #    the others use it), then sockets, then mounts (proc-fs-nfsd.mount, which
-#    nfsd uses).
+#    nfsd uses, and var-lib-nfs-rpc_pipefs.mount).
 if ((${#to_stop[@]} > 0)); then
 	keep_running=no
 	for unit in "${to_stop[@]}"; do

@@ -118,11 +118,16 @@ fi
 # neighbours, so the list is whatever is active, not a fixed set.
 # ---------------------------------------------------------------------------
 
+# The marker goes last: a setup stopped half way through the list leaves no
+# marker, so the next run takes the snapshot again rather than trusting a short
+# one (and teardown, without the marker, stops nothing).
 if ! task_manifest_has note "$SNAPSHOT_NOTE"; then
-	task_manifest_add note "$SNAPSHOT_NOTE"
+	units=$(nfs_active_units) || die "could not list the NFS units that are running (systemctl list-units failed); the task cannot tell what to stop afterwards."
 	while IFS= read -r unit; do
-		task_manifest_add note "$UNIT_NOTE$unit"
-	done < <(nfs_active_units)
+		[[ -n $unit ]] || continue
+		task_claim note "$UNIT_NOTE$unit"
+	done <<<"$units"
+	task_manifest_add note "$SNAPSHOT_NOTE"
 fi
 
 # ---------------------------------------------------------------------------
