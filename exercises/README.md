@@ -119,3 +119,9 @@ Copy the shape of `lab1`. Conventions:
   a PR. The leftover check covers a fixed list of sources, which each run prints up front
   together with what it cannot see — so if your lab creates a kind of state that list does not
   cover, a `PASS` is not evidence your teardown is complete, and the list needs to grow.
+
+Exam tasks (`exam/bank/<topic>/<id>.d/`) are small labs with the same scripts (`solve.sh` stands in for
+`solutions/`), except that a whole exam run shares one session manifest. A task's `setup.sh` and
+`teardown.sh` source `exam/lib/task-common.sh`, which holds the manifest helpers and the allow-list
+(only `llwl-exam-*` names, or paths under `/var/lib/llwl-exam/`). Verify one with
+`tools/vmtest.sh exam:exam/bank/<topic>/<id>`, with no `.q` or `.d` on the end.
