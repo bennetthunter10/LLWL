@@ -357,12 +357,13 @@ RESULTS_HEADER=$'qid\ttype\tscope\tresult\tconfidence\ttimestamp\tanswer'
 
 # results_path RESULTSDIR MODE SEED -- create RESULTSDIR if it is missing, make a
 # new results file holding only the header row, and print its path. The name is
-# <date>-<mode>-<seed>.tsv; when that exists, -2, -3, ... goes before .tsv. The
+# <date>-<mode>-<seed>.tsv, with the local date (the one the learner sees; the
+# timestamps inside stay UTC); when that exists, -2, -3, ... goes before .tsv. The
 # file is made with noclobber, so two runs can never share or overwrite one.
 results_path() {
 	local dir=$1 mode=$2 seed=$3 day base path n=1
 	mkdir -p -- "$dir"
-	day=$(date -u +%Y-%m-%d)
+	day=$(date +%Y-%m-%d)
 	base=$dir/$day-$mode-$seed
 	path=$base.tsv
 	while ! (set -o noclobber && printf '%s\n' "$RESULTS_HEADER" >"$path") 2>/dev/null; do

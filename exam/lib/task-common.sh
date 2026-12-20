@@ -70,19 +70,22 @@ _task_clean_abs() {
 }
 
 # task_state_dir_ok -- is EXAM_STATE_DIR something this runtime may create and
-# remove? (An absolute path that is not "/".)
+# remove? A clean absolute path whose last part starts with llwl-exam: everything
+# inside it may be deleted, so a slip such as EXAM_STATE_DIR=/etc must not count.
 task_state_dir_ok() {
-	_task_clean_abs "$EXAM_STATE_DIR" >/dev/null
+	local p
+	p=$(_task_clean_abs "$EXAM_STATE_DIR") || return 1
+	[[ ${p##*/} == llwl-exam* ]]
 }
 
 # task_path_allowed PATH -- 0 only for a path a task may create and delete:
 # absolute, no "..", "." or empty segment, not the state directory itself, and
-# either inside $EXAM_STATE_DIR or named llwl-exam-something. A trailing slash
-# is ignored.
+# either inside $EXAM_STATE_DIR (when that passes task_state_dir_ok) or named
+# llwl-exam-something. A trailing slash is ignored.
 task_path_allowed() {
 	local p state
 	p=$(_task_clean_abs "${1-}") || return 1
-	if state=$(_task_clean_abs "$EXAM_STATE_DIR"); then
+	if task_state_dir_ok && state=$(_task_clean_abs "$EXAM_STATE_DIR"); then
 		[[ $p != "$state" ]] || return 1
 		[[ $p == "$state"/* ]] && return 0
 	fi
@@ -115,7 +118,10 @@ task_mounted_at_or_below() {
 	local p=$1 cmd=${EXAM_FINDMNT:-findmnt} out t esc
 	command -v "$cmd" >/dev/null 2>&1 || return 2
 	out=$("$cmd" -rn -o TARGET 2>/dev/null) || return 2
-	# findmnt --raw writes a space in a mount point as \x20.
+	# findmnt --raw writes a space in a mount point as \x20, and every byte from
+	# 0x7f up as \xNN too. Only the space is translated here, which is enough
+	# because _task_clean_abs lets nothing but printable ASCII reach this point:
+	# allow wider paths there and this comparison must learn the other escapes.
 	esc=${p// /\\x20}
 	while IFS= read -r t; do
 		if [[ $t == "$esc" || $t == "$esc"/* ]]; then return 0; fi
@@ -132,9 +138,11 @@ task_mounted_at_or_below() {
 # root's, mode 600) and must not be writable by group or others. A manifest that
 # someone else could have edited is input from them, whatever the allow-lists
 # say. EXAM_FAKE_EUID stands in for the effective uid so the suite can pretend to
-# be root; it is read here and nowhere else.
+# be root; it is read here and nowhere else, and only when not really root.
 task_manifest_trusted() {
-	local m=$1 euid=${EXAM_FAKE_EUID:-$EUID}
+	local m=$1 euid=$EUID
+	# Never for a real root: root must not be talked into trusting a user's file.
+	if ((EUID != 0)); then euid=${EXAM_FAKE_EUID:-$EUID}; fi
 	if [[ -L $m ]]; then
 		_TASK_WHY="$m is a symlink"
 		return 1
@@ -265,7 +273,7 @@ task_state_cleanup() {
 	if [[ -f $m && ! -L $m ]] && task_path_allowed "$m" && ! grep -q '[^[:space:]]' "$m"; then
 		rm -f -- "$m"
 	fi
-	if state=$(_task_clean_abs "$EXAM_STATE_DIR") && [[ -d $state && ! -L $state ]]; then
+	if task_state_dir_ok && state=$(_task_clean_abs "$EXAM_STATE_DIR") && [[ -d $state && ! -L $state ]]; then
 		rmdir -- "$state" 2>/dev/null || true
 	fi
 }

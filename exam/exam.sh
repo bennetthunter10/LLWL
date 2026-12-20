@@ -471,7 +471,7 @@ ask_task() {
 }
 
 ask_written() {
-	ask "press Enter when you have discussed it"
+	ask "press Enter when you have discussed it "
 	ask_choice "[p]ass / [d]iscuss? " "p d"
 	if [[ $CHOICE == p ]]; then
 		record asked-pass - -
@@ -632,7 +632,7 @@ md_list_rows() {
 write_md() {
 	local md=${TSV%.tsv}.md
 	{
-		printf '# Exam results — %s, seed %s, %s\n\n' "$MODE" "$SEED" "$(date -u +%Y-%m-%d)"
+		printf '# Exam results — %s, seed %s, %s\n\n' "$MODE" "$SEED" "$(date +%Y-%m-%d)"
 		printf '```\n'
 		report_summary "$TSV" "$EXAM_BANK"
 		printf '```\n\n## Questions missed\n\n'
@@ -651,7 +651,7 @@ finish_run() {
 		review_rows "$TSV" all
 		;;
 	live)
-		printf '\nTo replay your misses:  %s review %s\n' "$0" "$TSV"
+		printf '\nTo replay your misses:  %q review %q\n' "$0" "$TSV"
 		;;
 	esac
 	write_md
@@ -686,7 +686,7 @@ main() {
 		EXAM_SEED=$SEED EXAM_TOPICS=$TOPICS EXAM_SCOPE=$SCOPE EXAM_DIFFICULTY=$DIFFICULTY \
 		EXAM_TYPES=$TYPES EXAM_MISSED=$MISSED
 	# Closed book: a task's check says nothing, so it cannot hint.
-	if [[ $MODE == closed ]]; then export EXAM_TASK_QUIET=1; fi
+	if [[ $MODE == closed ]]; then export EXAM_TASK_QUIET=1; else unset EXAM_TASK_QUIET; fi
 
 	drawn=$(draw_questions) || rc=$?
 	if ((rc != 0)); then exit "$rc"; fi

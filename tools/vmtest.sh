@@ -699,7 +699,10 @@ fi
 
 # Create the machine on first use. A real VM is required (not a container)
 # because the labs need systemd as PID 1.
-if ! orb list --quiet | grep --quiet --line-regexp --fixed-strings -- "$MACHINE"; then
+# The list is read into a variable first: grep --quiet stops at the first match,
+# and in a pipeline under pipefail orb could then die of SIGPIPE and fail the test.
+machines=$(orb list --quiet)
+if ! grep --quiet --line-regexp --fixed-strings -- "$MACHINE" <<<"$machines"; then
 	step "create $MACHINE"
 	orb create ubuntu:24.04 "$MACHINE"
 fi
@@ -713,7 +716,9 @@ fi
 step "sync the repo into $MACHINE"
 VM rm -rf /tmp/llwl
 VM mkdir -p /tmp/llwl
-tar --no-xattrs -C "$REPO" --exclude .git --exclude .superpowers --exclude .worktrees -cf - . | VM tar -C /tmp/llwl -xf -
+# COPYFILE_DISABLE keeps macOS tar from adding AppleDouble ._* files beside
+# anything with extended attributes.
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$REPO" --exclude .git --exclude .superpowers --exclude .worktrees -cf - . | VM tar -C /tmp/llwl -xf -
 VM chmod +x "$LAB_DIR/setup.sh" "$LAB_DIR/check.sh" "$LAB_DIR/teardown.sh"
 if [[ -n $TASK_STEM ]]; then
 	VM chmod +x "$SOLVE"
@@ -830,8 +835,9 @@ fi
 # 0.5. Provisioning.
 #
 # A lab may need packages the stock image lacks. It declares them, one apt
-# package per line, in exercises/<lab>/requires.txt; blank lines and # comments
-# are ignored and there is no other syntax. No file means no packages.
+# package per line, in exercises/<lab>/requires.txt (an exam task in
+# <stem>.d/requires.txt, read the same way); blank lines and # comments are
+# ignored and there is no other syntax. No file means no packages.
 #
 # Declarative rather than a provision.sh the harness would run as root, and
 # that is a security decision rather than a style one. A free-form root script

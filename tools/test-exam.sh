@@ -551,7 +551,7 @@ report_line() { report_summary "$1" "$BANK" | grep -- "^$2" || true; }
 
 test_results_path_collision() {
 	local dir=$TMP/rp-collision day p1 p2 p3
-	day=$(date -u +%Y-%m-%d)
+	day=$(date +%Y-%m-%d)
 	p1=$(results_path "$dir" open 1)
 	p2=$(results_path "$dir" open 1)
 	p3=$(results_path "$dir" open 1)
@@ -566,6 +566,16 @@ test_results_path_collision() {
 		"$dir/$day-open-1-4.tsv|2" "$p2|$(wc -l <"$p1" | tr -d ' ')"
 	assert_eq "results_path: a different seed or mode is a different name, no suffix" \
 		"$dir/$day-closed-9.tsv" "$(results_path "$dir" closed 9)"
+}
+
+# The file name carries the local date, the one the learner sees: two zones 26
+# hours apart never share a date, so a UTC name could match at most one of them.
+test_results_path_local_date() {
+	local a b
+	a=$(TZ=Etc/GMT+12 results_path "$TMP/rp-tz-a" open 1)
+	b=$(TZ=Pacific/Kiritimati results_path "$TMP/rp-tz-b" open 1)
+	assert_eq "results_path: the file name has the local date" \
+		"$TMP/rp-tz-a/$(TZ=Etc/GMT+12 date +%Y-%m-%d)-open-1.tsv|$TMP/rp-tz-b/$(TZ=Pacific/Kiritimati date +%Y-%m-%d)-open-1.tsv" "$a|$b"
 }
 
 test_results_path_creates_dir() {
@@ -910,13 +920,21 @@ test_run_live_task_pass_fail_and_pause() {
 		"yes|fx-t-1 wrong - -" "$(r_has 'FAIL')|$(r_rows_joined)"
 }
 
+test_run_live_replay_line_quoted() {
+	local res="$TMP/with space/res"
+	mkdir -p "$res"
+	RUN_RES=$res run_exam "$MC3" --topics alpha --type mc --seed 3 --mode live
+	assert_eq "live: the replay command quotes a results path with a space in it" \
+		"yes" "$(r_has "To replay your misses:  $(printf '%q' "$EXAMSH") review $(printf '%q' "$(r_tsv)")")"
+}
+
 test_run_live_written_verdict() {
 	run_exam $'\np\n' --topics alpha --type written --mode live
 	assert_eq "live: written p -> asked-pass, confidence and answer -" \
 		"0|fx-w-1 asked-pass - -" "$(r_rc)|$(r_rows_joined)"
 	assert_eq "live: the prompt and the discuss prompt are shown, the model answer is not" \
 		"yes|yes|0|0" \
-		"$(r_has 'Explain the difference between a user and a group, in your own words.')|$(r_has 'press Enter when you have discussed it')|$(r_count 'identity that owns files')|$(r_count 'follow-up')"
+		"$(r_has 'Explain the difference between a user and a group, in your own words.')|$(r_has 'press Enter when you have discussed it ')|$(r_count 'identity that owns files')|$(r_count 'follow-up')"
 	run_exam $'\nd\n' --topics alpha --type written --mode live
 	assert_eq "live: written d -> asked-discuss" "fx-w-1 asked-discuss - -" "$(r_rows_joined)"
 	run_exam $'\nx\n\nzz\n' --topics alpha --type written --mode live
@@ -1424,7 +1442,7 @@ tt_new() {
 	TT_N=$((TT_N + 1))
 	TT=$TTBASE/t$TT_N
 	rm -rf "$TT"
-	mkdir -p "$TT/state" "$TT/db" "$TT/bank"
+	mkdir -p "$TT/llwl-exam-state" "$TT/db" "$TT/bank"
 	: >"$TT/log"
 	: >"$TT/db/passwd"
 	: >"$TT/db/group"
@@ -1441,7 +1459,7 @@ tt_eval() {
 	done
 	env -u EXAM_TASK_ID -u EXAM_TASK_QUIET -u EXAM_FAKE_ROOT -u EXAM_FINDMNT \
 		PATH="$TSTUB:$PATH" TT_LOG="$TT/log" STUB_DB="$TT/db" TASK_COMMON="$TASKCOMMON" TT_B="$TT/bank" \
-		EXAM_STATE_DIR="$TT/state" EXAM_MANIFEST="$TT/state/session.manifest" RUN_PRIV= \
+		EXAM_STATE_DIR="$TT/llwl-exam-state" EXAM_MANIFEST="$TT/llwl-exam-state/session.manifest" RUN_PRIV= \
 		${extra[@]+"${extra[@]}"} \
 		"$BASH" -c $'set -euo pipefail; source "$1"; source "$2"; eval "$3"' _ "$HERE/../exam/lib/exam-common.sh" "$TASKLIB" "$code" \
 		<"$TT/in" >"$TT/stdout" 2>"$TT/stderr" || rc=$?
@@ -1456,15 +1474,15 @@ tt_exists() { if [[ -e $1 || -L $1 ]]; then echo yes; else echo no; fi; }
 # The log, or the manifest, as one line with | between lines.
 tt_log() { { grep -v '^findmnt' "$TT/log" || true; } | tr '\n' '|' | sed 's/|$//'; }
 tt_mf() {
-	if [[ -f $TT/state/session.manifest ]]; then
-		tr '\n' '|' <"$TT/state/session.manifest" | sed 's/|$//'
+	if [[ -f $TT/llwl-exam-state/session.manifest ]]; then
+		tr '\n' '|' <"$TT/llwl-exam-state/session.manifest" | sed 's/|$//'
 	else
 		printf 'MISSING'
 	fi
 }
 tt_write_mf() {
-	mkdir -p "$TT/state"
-	printf '%s\n' "$@" >"$TT/state/session.manifest"
+	mkdir -p "$TT/llwl-exam-state"
+	printf '%s\n' "$@" >"$TT/llwl-exam-state/session.manifest"
 }
 tt_allowed() {
 	local p=$1
@@ -1482,7 +1500,7 @@ tt_teardown() {
 test_path_allowed_inside_and_prefix() {
 	local s p ok=""
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	for p in "$s/a" "$s/a/b/c" "$s/a/" "$s/with space" "/etc/llwl-exam-thing" "/srv/llwl-exam-x/" "$TT/llwl-exam-here"; do
 		ok="$ok$(tt_allowed "$p") "
 	done
@@ -1495,7 +1513,7 @@ test_path_allowed_inside_and_prefix() {
 test_path_allowed_rejects_dotdot_and_outside() {
 	local s p got want
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	got=""
 	for p in /etc/passwd "$s/../x" "$s/a/.." "$s/./x" "$s//x" "$s" "$s/" "relative/llwl-exam-x" "" / \
 		"${s}-sibling/x" /etc/llwl-exam /llwl-exam-x/.. "$s/a\\b" "$s/a"$'\t'"b" /var/lib/llwl-examx/y; do
@@ -1509,7 +1527,7 @@ test_path_allowed_rejects_dotdot_and_outside() {
 test_manifest_add_lines_and_rejects() {
 	local m
 	tt_new
-	m=$TT/state/session.manifest
+	m=$TT/llwl-exam-state/session.manifest
 	tt_eval $'EXAM_TASK_ID=t1 task_manifest_add path "$T_V"' T_V='/x/llwl-exam-a b'
 	assert_eq "task_manifest_add: one '<id> <kind> <value>' line, a value with spaces kept whole" \
 		"0|t1 path /x/llwl-exam-a b" "$(tt_rc)|$(cat "$m")"
@@ -1530,13 +1548,13 @@ test_manifest_add_lines_and_rejects() {
 	assert_eq "task_manifest_add: a task id with a space is refused" "1|2" "$(tt_rc)|$(wc -l <"$m" | tr -d ' ')"
 	tt_eval 'unset EXAM_MANIFEST; task_manifest_add note hi'
 	assert_eq "task_manifest_add: the default manifest is standalone.manifest in the state dir" \
-		"0|standalone note hi" "$(tt_rc)|$(cat "$TT/state/standalone.manifest")"
+		"0|standalone note hi" "$(tt_rc)|$(cat "$TT/llwl-exam-state/standalone.manifest")"
 }
 
 test_teardown_standard_removes_allowed_entries() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$s/t1/deep" "$s/home-u1"
 	: >"$s/t1/deep/file"
 	printf 'llwl-exam-u1:x:900:900::%s:/bin/sh\n' "$s/home-u1" >"$TT/db/passwd"
@@ -1556,7 +1574,7 @@ test_teardown_standard_removes_allowed_entries() {
 test_teardown_standard_refuses_tampered_manifest() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$s/keep" "$TT/x"
 	printf 'root:x:0:0::/root:/bin/bash\n' >"$TT/db/passwd"
 	printf 'docker:x:999:\n' >"$TT/db/group"
@@ -1580,7 +1598,7 @@ test_teardown_standard_refuses_tampered_manifest() {
 test_teardown_standard_leaves_other_tasks_alone() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$s/a" "$s/b"
 	printf 'llwl-exam-u2:x:901:901::/nonexistent:/bin/sh\n' >"$TT/db/passwd"
 	tt_write_mf "t2 path $s/b" "t1 path $s/a" "t2 user llwl-exam-u2" "t10 path $s/b"
@@ -1597,7 +1615,7 @@ test_teardown_standard_leaves_other_tasks_alone() {
 test_teardown_standard_rewrites_manifest_atomically() {
 	local s m
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	m=$s/session.manifest
 	mkdir -p "$s/a"
 	tt_write_mf "t2 note keep" "t1 path $s/a" "t3 note also"
@@ -1615,7 +1633,7 @@ test_teardown_standard_rewrites_manifest_atomically() {
 test_teardown_standard_never_deletes_through_a_mount() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$s/m1/sub" "$s/m1-other"
 	: >"$s/m1/sub/precious"
 	printf '%s\n' "$s/m1/sub" >"$TT/mounts"
@@ -1642,7 +1660,7 @@ test_teardown_standard_never_deletes_through_a_mount() {
 test_teardown_standard_findmnt_unavailable_refuses() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$s/m1"
 	tt_write_mf "t1 path $s/m1"
 	tt_teardown t1 EXAM_FINDMNT=llwl-no-such-findmnt
@@ -1655,7 +1673,7 @@ test_teardown_standard_findmnt_unavailable_refuses() {
 test_teardown_standard_symlinks() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$TT/outside" "$TT/outside2" "$TT/real"
 	: >"$TT/outside/keep.txt"
 	: >"$TT/outside2/victim"
@@ -1682,7 +1700,7 @@ test_teardown_standard_symlinks() {
 test_teardown_standard_tolerates_what_is_gone() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	tt_write_mf "t1 path $s/never-made" "t1 unit llwl-exam-gone.service" "t1 user llwl-exam-gone" "t1 group llwl-exam-gone"
 	tt_teardown t1 STUB_DISABLE_RC=1
 	assert_eq "gone paths, a unit that does not exist, a missing account and group: rc 0 and the lines go" \
@@ -1703,7 +1721,7 @@ test_teardown_standard_tolerates_what_is_gone() {
 test_teardown_standard_user_home_gate() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$s/h"
 	printf 'llwl-exam-u1:x:900:900::/etc:/bin/sh\n' >"$TT/db/passwd"
 	tt_write_mf "t1 user llwl-exam-u1"
@@ -1731,7 +1749,7 @@ test_teardown_standard_user_home_gate() {
 test_teardown_standard_user_home_gate_symlinks_and_slashes() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$TT/outside/h" "$s/real"
 	ln -s "$TT/outside/h" "$s/hl"
 	tt_write_mf "t1 user llwl-exam-u1"
@@ -1769,7 +1787,7 @@ test_teardown_standard_user_home_gate_symlinks_and_slashes() {
 test_manifest_ownership_and_mode_checked() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$s/a"
 	tt_write_mf "t1 path $s/a"
 	chmod 600 "$s/session.manifest"
@@ -1807,12 +1825,12 @@ test_manifest_ownership_and_mode_checked() {
 test_session_start_refuses_untrusted_existing_manifest() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	tt_eval $'mkdir -p "$EXAM_STATE_DIR"; ln -s "$TT_LOG" "$EXAM_STATE_DIR/session-$$.manifest"; rc=0; task_session_start || rc=$?; echo "rc=$rc"'
 	assert_eq "session start: a pre-existing symlink as the session manifest is refused, and left alone" \
 		"rc=1|yes|yes" "$(grep '^rc=' "$TT/stdout")|$(tt_err_has 'not trusted')|$([[ -L $(ls "$s"/session-*.manifest) ]] && echo yes || echo no)"
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	tt_eval $'mkdir -p "$EXAM_STATE_DIR"; : >"$EXAM_STATE_DIR/session-$$.manifest"; rc=0; task_session_start || rc=$?; echo "rc=$rc"' EXAM_FAKE_EUID=0
 	assert_eq "session start: a pre-existing manifest owned by someone else is refused" \
 		"rc=1|yes" "$(grep '^rc=' "$TT/stdout")|$(tt_err_has 'not trusted')"
@@ -1825,7 +1843,7 @@ test_session_start_refuses_untrusted_existing_manifest() {
 test_non_ascii_paths_refused() {
 	local s loc locs="C" p
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	# One UTF-8 locale if the machine has one; the C locale is always run.
 	loc=$(locale -a 2>/dev/null | grep -i 'utf-\{0,1\}8' | head -1 || true)
 	if [[ -n $loc ]]; then locs="C $loc"; fi
@@ -1838,7 +1856,7 @@ STUB
 	chmod +x "$TTBASE/bin-rm/rm"
 	for loc in $locs; do
 		tt_new
-		s=$TT/state
+		s=$TT/llwl-exam-state
 		assert_eq "[$loc] task_path_allowed: a UTF-8 é, a raw 0xff byte, DEL, and the llwl-exam- prefix route are all refused; plain ASCII still passes" \
 			"no no no no yes yes" \
 			"$(tt_allowed "$s/café" LC_ALL="$loc") $(tt_allowed "$s/caf"$'\xff' LC_ALL="$loc") $(tt_allowed "$s/a"$'\x7f' LC_ALL="$loc") $(tt_allowed "/srv/llwl-exam-café" LC_ALL="$loc") $(tt_allowed "$s/with space" LC_ALL="$loc") $(tt_allowed "$s/a~z" LC_ALL="$loc")"
@@ -1863,14 +1881,14 @@ STUB
 test_teardown_standard_cleans_up_when_empty() {
 	local s
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$s/a"
 	tt_write_mf "t1 path $s/a"
 	tt_teardown t1
 	assert_eq "nothing left: the manifest and then the (empty) state dir are removed" \
 		"0|MISSING|no" "$(tt_rc)|$(tt_mf)|$(tt_exists "$s")"
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$s/a"
 	: >"$s/stray"
 	tt_write_mf "t1 path $s/a"
@@ -1878,7 +1896,7 @@ test_teardown_standard_cleans_up_when_empty() {
 	assert_eq "a state dir with something else in it is left alone, never rm -rf'd" \
 		"0|MISSING|yes" "$(tt_rc)|$(tt_mf)|$(tt_exists "$s/stray")"
 	tt_new
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	mkdir -p "$s/a"
 	tt_write_mf "t1 path $s/a" "t2 note later"
 	tt_teardown t1
@@ -1886,13 +1904,13 @@ test_teardown_standard_cleans_up_when_empty() {
 	tt_new
 	tt_teardown t1
 	assert_eq "no manifest at all: rc 0, and the empty state dir is removed" \
-		"0|no" "$(tt_rc)|$(tt_exists "$TT/state")"
+		"0|no" "$(tt_rc)|$(tt_exists "$TT/llwl-exam-state")"
 }
 
 test_manifest_has_and_claim() {
 	local m
 	tt_new
-	m=$TT/state/session.manifest
+	m=$TT/llwl-exam-state/session.manifest
 	tt_write_mf "t1 path /x/llwl-exam-a" "t2 path /x/llwl-exam-b" "t1 user llwl-exam-u" "standalone note n"
 	tt_eval $'for v in /x/llwl-exam-a /x/llwl-exam-b /x/llwl-exam-a/sub "/x/llwl-exam-."; do
 	if task_manifest_has path "$v"; then printf yes; else printf no; fi
@@ -1909,7 +1927,7 @@ done' EXAM_TASK_ID=t1
 	tt_new
 	tt_eval $'if task_manifest_has path /x/llwl-exam-a; then echo yes; else echo no; fi' EXAM_TASK_ID=t1
 	assert_eq "task_manifest_has: no manifest at all is a no, not an error" "0|no" "$(tt_rc)|$(tt_out)"
-	m=$TT/state/session.manifest
+	m=$TT/llwl-exam-state/session.manifest
 	tt_eval $'task_claim path /x/llwl-exam-a; task_claim path /x/llwl-exam-a; task_claim user llwl-exam-u' EXAM_TASK_ID=t1
 	assert_eq "task_claim: records a line once, however often it is called" \
 		"0|t1 path /x/llwl-exam-a|t1 user llwl-exam-u" "$(tt_rc)|$(tr '\n' '|' <"$m" | sed 's/|$//')"
@@ -2035,7 +2053,7 @@ test_task_refuse_nondir() {
 test_task_replant_unit() {
 	local d
 	tt_new
-	d=$TT/state/rp
+	d=$TT/llwl-exam-state/rp
 	mkdir -p "$d" "$TT/outside"
 	: >"$d/dropin"
 	: >"$d/unrecorded"
@@ -2085,7 +2103,7 @@ tt_eval_closed_stdout() {
 	done
 	env -u EXAM_TASK_ID -u EXAM_TASK_QUIET -u EXAM_FAKE_ROOT -u EXAM_FINDMNT \
 		PATH="$TSTUB:$PATH" TT_LOG="$TT/log" STUB_DB="$TT/db" TASK_COMMON="$TASKCOMMON" TT_B="$TT/bank" \
-		EXAM_STATE_DIR="$TT/state" EXAM_MANIFEST="$TT/state/session.manifest" RUN_PRIV= \
+		EXAM_STATE_DIR="$TT/llwl-exam-state" EXAM_MANIFEST="$TT/llwl-exam-state/session.manifest" RUN_PRIV= \
 		${extra[@]+"${extra[@]}"} \
 		"$BASH" -c $'set -euo pipefail; source "$1"; source "$2"; eval "$3"' _ "$HERE/../exam/lib/exam-common.sh" "$TASKLIB" "$code" \
 		<"$TT/in" 2>"$TT/stderr" | true || rc=$?
@@ -2103,13 +2121,13 @@ sleep 0.5
 task_session_end' T_CHATTER=1
 	assert_eq "session end with stdout closed: the teardown ran to the end (its last line is in the log)" \
 		"1|1" "$(grep -c '^teardown a' "$TT/log" || true)|$(grep -c '^done-teardown a' "$TT/log" || true)"
-	assert_eq "session end with stdout closed: the state dir and manifest are gone" "no" "$(tt_exists "$TT/state")"
+	assert_eq "session end with stdout closed: the state dir and manifest are gone" "no" "$(tt_exists "$TT/llwl-exam-state")"
 }
 
 test_session_start_creates_private_manifest() {
 	local s m
 	tt_new
-	s=$TT/fresh/state
+	s=$TT/fresh/llwl-exam-state
 	tt_eval $'task_session_start; echo "$EXAM_MANIFEST"' EXAM_STATE_DIR="$s"
 	m=$(tt_out)
 	assert_eq "session start: rc 0, EXAM_MANIFEST is session-<pid>.manifest in the new state dir" \
@@ -2117,7 +2135,7 @@ test_session_start_creates_private_manifest() {
 	assert_eq "session start: the manifest is empty and mode 600" \
 		"0|1" "$(wc -c <"$m" | tr -d ' ')|$(find "$m" -maxdepth 0 -perm 600 | wc -l | tr -d ' ')"
 	: >"$TT/afile"
-	tt_eval 'task_session_start' EXAM_STATE_DIR="$TT/afile/state"
+	tt_eval 'task_session_start' EXAM_STATE_DIR="$TT/afile/llwl-exam-state"
 	assert_eq "session start: fails (non-zero, a message) when the state dir cannot be made" \
 		"1|yes" "$(tt_rc)|$(tt_err_has 'could not create the task session')"
 	tt_eval 'task_session_start' EXAM_STATE_DIR=relative/dir
@@ -2319,14 +2337,14 @@ test_task_run_status_mapping() {
 	local s
 	tt_new
 	tt_mk_task a
-	s=$TT/state
+	s=$TT/llwl-exam-state
 	printf '\n' >"$TT/in"
 	tt_eval "$TT_RUN_A"
 	assert_eq "task_run: check.sh passing -> 0; the ready line once; the question is not reprinted; check output shown" \
 		"rc=0 id=a|1|0|yes|yes" \
 		"$(grep '^rc=' "$TT/stdout")|$(grep -c '^The machine is ready. Work on it, then press Enter to check.$' "$TT/stdout" || true)|$(grep -c 'THE QUESTION TEXT' "$TT/stdout" || true)|$(tt_has CHECK-STDOUT)|$(tt_err_has CHECK-STDERR)"
 	assert_eq "task_run: setup got the session manifest, the task id and the state dir; check ran as the current user" \
-		"setup a manifest=$TT/state/session-NNN.manifest state=$s|check a uid=$(id -u)" \
+		"setup a manifest=$TT/llwl-exam-state/session-NNN.manifest state=$s|check a uid=$(id -u)" \
 		"$(sed -n 1p "$TT/log" | sed 's/session-[0-9]*/session-NNN/')|$(sed -n 2p "$TT/log")"
 	assert_eq "task_run: the Enter was not eaten by setup.sh's 'cat' (stdin is closed to it)" \
 		"2" "$(wc -l <"$TT/log" | tr -d ' ')"
@@ -2355,7 +2373,7 @@ test_task_run_setup_failure_and_teardown() {
 		"$(grep '^rc=' "$TT/stdout")|$(tt_has 'setting up this task failed')|$(tt_err_has 'setup went wrong')|$(tt_has CHECK-STDOUT)"
 	assert_eq "setup failing: teardown still runs for it, and nothing is left behind" \
 		"setup a|teardown a|end=0|no" \
-		"$(tt_log | sed 's/ manifest=.*|/|/')|$(grep '^end=' "$TT/stdout" | head -1)|$(tt_exists "$TT/state")"
+		"$(tt_log | sed 's/ manifest=.*|/|/')|$(grep '^end=' "$TT/stdout" | head -1)|$(tt_exists "$TT/llwl-exam-state")"
 }
 
 test_task_run_refuses_to_run_check_as_root() {
@@ -2402,7 +2420,7 @@ task_session_end; echo "end2=$?"' T_FAIL_SETUP=c
 	assert_eq "session end: teardown in reverse (b, c with its failed setup, a), then nothing more on the second call" \
 		"teardown b|teardown c|teardown a" "$(grep '^teardown' "$TT/log" | tr '\n' '|' | sed 's/|$//')"
 	assert_eq "session end: rc 0 both times, and the state dir and manifest are gone" \
-		"end1=0|end2=0|no" "$(grep '^end' "$TT/stdout" | tr '\n' '|')$(tt_exists "$TT/state")"
+		"end1=0|end2=0|no" "$(grep '^end' "$TT/stdout" | tr '\n' '|')$(tt_exists "$TT/llwl-exam-state")"
 	assert_eq "session end: the second call ran no teardown (3 in all)" "3" "$(grep -c '^teardown' "$TT/log" || true)"
 	tt_new
 	tt_mk_task a
@@ -2418,7 +2436,7 @@ rc=0; task_session_end || rc=$?; echo "end=$rc"' T_FAIL_TEARDOWN=b
 	tt_new
 	tt_eval 'task_session_end; echo "end=$?"'
 	assert_eq "session end before any session start: rc 0, nothing created" \
-		"end=0|0|no" "$(cat "$TT/stdout")|$(wc -c <"$TT/log" | tr -d ' ')|$(tt_exists "$TT/state/x")"
+		"end=0|0|no" "$(cat "$TT/stdout")|$(wc -c <"$TT/log" | tr -d ' ')|$(tt_exists "$TT/llwl-exam-state/x")"
 }
 
 # The runner exports EXAM_TASK_QUIET for closed book only.
@@ -2438,6 +2456,9 @@ STUB
 	done
 	assert_eq "runner: EXAM_TASK_QUIET is 1 in closed mode and unset in open and live" \
 		"quiet=unset quiet=1 quiet=unset " "$got"
+	run_exam $'\n\n' EXAM_TASK_LIB="$lib" EXAM_TASK_QUIET=1 --mode open --topics alpha --type task --seed 1
+	assert_eq "runner: an EXAM_TASK_QUIET=1 left in the environment does not hide an open run's checks" \
+		"quiet=unset" "$(tr -d '\n' <"$STUB_LOG")"
 }
 
 # The case the earlier runner test could not reach: Ctrl-C while a real, foreground
@@ -2455,7 +2476,7 @@ test_run_sigint_while_check_is_running() {
 		set -m
 		exec 3<>"$fifo"
 		env EXAM_BANK="$TT/bank" EXAM_RESULTS="$RES" EXAM_UNAME=Linux PATH="$TSTUB:$PATH" TT_LOG="$TT/log" \
-			STUB_DB="$TT/db" TASK_COMMON="$TASKCOMMON" EXAM_STATE_DIR="$TT/state" RUN_PRIV= \
+			STUB_DB="$TT/db" TASK_COMMON="$TASKCOMMON" EXAM_STATE_DIR="$TT/llwl-exam-state" RUN_PRIV= \
 			T_CHECK_MARK="$TT/check.started" T_CHECK_SLEEP=1 \
 			"$BASH" "$EXAMSH" --mode open --type task --seed 1 <&3 >"$TT/run.out" 2>"$TT/run.err" &
 		pid=$!
@@ -2481,7 +2502,7 @@ test_run_sigint_while_check_is_running() {
 		"130|st-1 skipped - -" "$(cat "$TT/run.rc")|$(awk -F'\t' 'NR == 2 { print $1 " " $4 " " $5 " " $7 }' "$tsv")"
 	assert_eq "SIGINT during check.sh: setup, check and exactly one teardown; the state dir is gone" \
 		"1|1|1|no" \
-		"$(grep -c '^setup' "$TT/log" || true)|$(grep -c '^check' "$TT/log" || true)|$(grep -c '^teardown' "$TT/log" || true)|$(tt_exists "$TT/state")"
+		"$(grep -c '^setup' "$TT/log" || true)|$(grep -c '^check' "$TT/log" || true)|$(grep -c '^teardown' "$TT/log" || true)|$(tt_exists "$TT/llwl-exam-state")"
 }
 
 # Ctrl-C while the end-of-exam teardown runs must not cut it short: the runner
@@ -2570,7 +2591,7 @@ task_session_end; echo "end=$?"'
 		"finish=0|left=0 manifest=yes size=0 a=no|b=yes|end=0" \
 		"$(grep '^finish=' "$TT/stdout")|$(grep '^left=' "$TT/stdout")|$(grep '^b=' "$TT/stdout")|$(grep '^end=' "$TT/stdout")"
 	assert_eq "task_finish: a torn down once, b torn down by the session end; nothing is left" \
-		"teardown a|teardown b|no" "$(grep '^teardown' "$TT/log" | tr '\n' '|' | sed 's/|$//')|$(tt_exists "$TT/state")"
+		"teardown a|teardown b|no" "$(grep '^teardown' "$TT/log" | tr '\n' '|' | sed 's/|$//')|$(tt_exists "$TT/llwl-exam-state")"
 	tt_new
 	tt_mk_task a
 	printf '\n' >"$TT/in"
@@ -2595,6 +2616,23 @@ task_finish; echo "again=$?"
 task_session_end'
 	assert_eq "task_finish: after a task that never got on the list, and a second time, it does nothing" \
 		"finish=0|again=0|1" "$(grep '^finish=' "$TT/stdout")|$(grep '^again=' "$TT/stdout")|$(grep -c '^teardown' "$TT/log" || true)"
+}
+
+# EXAM_STATE_DIR must be named llwl-exam...: a typo such as EXAM_STATE_DIR=/etc
+# would otherwise make everything under it deletable and rmdir-able.
+test_state_dir_floor() {
+	tt_new
+	mkdir -p "$TT/state/x"
+	tt_eval $'rc=0; task_session_start || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$TT/state/new"
+	assert_eq "a state dir not named llwl-exam...: session start refuses and makes nothing" \
+		"rc=1|yes|no" "$(grep '^rc=' "$TT/stdout")|$(tt_err_has 'llwl-exam')|$(tt_exists "$TT/state/new")"
+	assert_eq "a state dir not named llwl-exam...: paths inside it are not allowed (llwl-exam- names still are)" \
+		"no yes" "$(tt_allowed "$TT/state/x" EXAM_STATE_DIR="$TT/state") $(tt_allowed "$TT/state/llwl-exam-x" EXAM_STATE_DIR="$TT/state")"
+	mkdir -p "$TT/empty"
+	tt_eval $'task_state_cleanup; task_recover_stale; echo "rc=$?"' EXAM_STATE_DIR="$TT/empty"
+	assert_eq "a state dir not named llwl-exam...: cleanup never rmdirs it" "rc=0|yes" "$(grep '^rc=' "$TT/stdout")|$(tt_exists "$TT/empty")"
+	assert_eq "llwl-exam itself and llwl-exam-anything are fine" \
+		"yes yes" "$(tt_allowed "$TT/llwl-exam/x" EXAM_STATE_DIR="$TT/llwl-exam") $(tt_allowed "$TT/llwl-exam-st/x" EXAM_STATE_DIR="$TT/llwl-exam-st")"
 }
 
 # ---------------------------------------------------------------------------
@@ -3002,6 +3040,7 @@ test_estimate_minutes
 test_pkg_installed_false_for_nonsense
 test_results_path_collision
 test_results_path_creates_dir
+test_results_path_local_date
 test_result_append_columns
 test_result_append_rejects
 test_seen_and_missed
@@ -3016,6 +3055,7 @@ test_run_closed_no_feedback_until_end
 test_run_live_mc_no_feedback_and_replay_line
 test_run_live_task_pass_fail_and_pause
 test_run_live_written_verdict
+test_run_live_replay_line_quoted
 test_run_confidence_then_answer_recorded
 test_run_writes_md_summary
 test_md_missed_and_discuss_lists
@@ -3084,6 +3124,7 @@ test_manifest_ownership_and_mode_checked
 test_session_start_refuses_untrusted_existing_manifest
 test_non_ascii_paths_refused
 test_run_int_during_final_teardown_is_ignored
+test_state_dir_floor
 test_net02_config_scan
 test_net02_nfs_active_units
 test_net02_strip_share_lines

@@ -197,7 +197,7 @@ _task_manifest_make() {
 task_session_start() {
 	local manifest
 	if ! task_state_dir_ok; then
-		warn "EXAM_STATE_DIR must be an absolute path other than /, not '$EXAM_STATE_DIR'"
+		warn "EXAM_STATE_DIR must be an absolute path whose last part starts with llwl-exam, not '$EXAM_STATE_DIR'"
 		return 1
 	fi
 	task_recover_stale || true
