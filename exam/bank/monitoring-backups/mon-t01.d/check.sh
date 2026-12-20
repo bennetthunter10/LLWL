@@ -43,13 +43,24 @@ else
 	finish || exit 1
 fi
 
-# The whole property into a variable first: grep -q in a pipeline can make the
-# writer die of SIGPIPE, which pipefail then reports as a failure.
+# The unit must run the job script and nothing else: ExecStart's argument vector,
+# as systemd parsed it, is the script or "bash <script>" exactly, and there is
+# one ExecStart. A substring match would let "/bin/true # <script>" through.
+# (The property goes into a variable first: grep -q in a pipeline can make the
+# writer die of SIGPIPE, which pipefail then reports as a failure.)
 execstart=$(systemctl show --property=ExecStart --value -- "$UNIT" 2>/dev/null || true)
-if [[ $execstart == *"$SCRIPT"* ]]; then
+argv_re='argv\[\]=([^;]*) ; ignore_errors='
+entries=$(grep -o 'argv\[\]=' <<<"$execstart" | wc -l | tr -d ' ' || true)
+argv=""
+if [[ $execstart =~ $argv_re ]]; then argv=${BASH_REMATCH[1]}; fi
+case $argv in
+"$SCRIPT" | "bash $SCRIPT" | "/bin/bash $SCRIPT" | "/usr/bin/bash $SCRIPT" | "/usr/bin/env bash $SCRIPT") ok=yes ;;
+*) ok=no ;;
+esac
+if [[ $ok == yes && $entries == 1 ]]; then
 	pass "$UNIT still runs $SCRIPT"
 else
-	fail "$UNIT does not run $SCRIPT any more"
+	fail "$UNIT does not run $SCRIPT, and only that, any more"
 fi
 
 if (cd -- "$TASKDIR" && sha256sum --check --status checksums.sha256) 2>/dev/null; then

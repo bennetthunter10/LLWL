@@ -213,6 +213,29 @@ task_claim() {
 	task_manifest_has "$@" || task_manifest_add "$@"
 }
 
+# task_note_get PREFIX -- print what follows PREFIX in this task's newest note
+# line that starts with it ("<EXAM_TASK_ID> note PREFIX..."), and return 0; return
+# 1 and print nothing if there is none, if the manifest is not trusted, or if
+# PREFIX is empty. PREFIX is literal text, never a pattern. A setup records a
+# value it must give back ("note swappiness-original=20") and its teardown reads
+# it here; the standard teardown drops note lines, so read it first. The value is
+# whatever was written: the caller checks that it is what it expects.
+task_note_get() {
+	local prefix=${1-} m line want val="" found=1
+	m=$(task_manifest_file)
+	[[ -n $prefix && -f $m ]] || return 1
+	task_manifest_trusted "$m" || return 1
+	want="${EXAM_TASK_ID:-standalone} note $prefix"
+	while IFS= read -r line || [[ -n $line ]]; do
+		if [[ $line == "$want"* ]]; then
+			val=${line#"$want"}
+			found=0
+		fi
+	done <"$m"
+	((found == 0)) || return 1
+	printf '%s\n' "$val"
+}
+
 # task_state_cleanup -- remove the manifest if nothing is left in it, then the
 # state directory if that is now empty. rmdir, never rm -rf: a directory with
 # anything else in it stays.

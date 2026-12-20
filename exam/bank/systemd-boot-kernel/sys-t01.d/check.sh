@@ -17,9 +17,11 @@ source "$HERE/../../../../exercises/lib/common.sh"
 TASKDIR=${EXAM_STATE_DIR:-/var/lib/llwl-exam}/sys-t01
 SCRIPT=$TASKDIR/flaky.sh
 UNIT=llwl-exam-flaky.service
-# How long a replacement may take. The question allows ten seconds; polled
-# four times a second.
-WAIT_POLLS=40
+# How long a replacement may take. The question allows ten seconds; there is a
+# second of grace on top, so that a restart delay of exactly ten seconds, plus
+# the time systemd and this loop take, is not a coin toss. Polled four times a
+# second.
+WAIT_POLLS=44
 
 need_linux
 need_cmd systemctl
@@ -41,16 +43,43 @@ main_pid() {
 	printf '%s\n' "$p"
 }
 
-# runs_helper PID -- is PID the helper script, run by bash? The script is the
-# LAST argument and there are at most three, so a command that merely mentions
-# the path (bash -c 'sleep infinity # the path') does not count.
+# runs_helper PID -- is PID the helper script, run by a shell? Three tests, so
+# that no stand-in for the script gets through (an executable that is not a
+# shell is refused at once; anything else is retried for a few seconds):
+#   * the executable behind the process (root can read the link; the learner
+#     cannot, for a service's process) is bash, dash or sh, so "tail -f <script>"
+#     and "cat <script>" are out however the arguments look;
+#   * the script is the LAST argument and there are at most three, so a command
+#     that merely mentions the path (bash -c 'sleep infinity # the path') is out;
+#   * the process said so itself: the script's first act is to print
+#     "llwl-exam-flaky: up, pid <its own pid>", which only the real script does,
+#     and the journal has it for this pid.
 runs_helper() {
-	local -a args=()
-	local a
-	while IFS= read -r a || [[ -n $a ]]; do
-		args[${#args[@]}]=$a
-	done < <(tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null || true)
-	((${#args[@]} >= 1 && ${#args[@]} <= 3)) && [[ ${args[${#args[@]} - 1]} == "$SCRIPT" ]]
+	local -a args
+	local a exe n i log
+	# Tried for a few seconds: systemd reports the new main PID a moment before
+	# the process has exec'd the script, and until then its cmdline is systemd's.
+	for ((i = 0; i < 10; i++)); do
+		args=()
+		while IFS= read -r a || [[ -n $a ]]; do
+			args[${#args[@]}]=$a
+		done < <(tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null || true)
+		n=${#args[@]}
+		if ((n >= 1 && n <= 3)) && [[ ${args[n - 1]} == "$SCRIPT" ]]; then
+			exe=$(sudo -n readlink -- "/proc/$1/exe" 2>/dev/null || true)
+			case ${exe##*/} in
+			bash | dash | sh)
+				log=$(sudo -n journalctl --unit "$UNIT" --output cat --no-pager --lines 300 2>/dev/null || true)
+				if grep -Fxq -- "llwl-exam-flaky: up, pid $1" <<<"$log"; then
+					return 0
+				fi
+				;;
+			*) return 1 ;;
+			esac
+		fi
+		sleep 0.5
+	done
+	return 1
 }
 
 # --- is there something to test ----------------------------------------------
@@ -110,7 +139,7 @@ for round in 1 2; do
 	done
 	if ((new == 0)); then
 		state=$(systemctl show --property=ActiveState,Result --value -- "$UNIT" 2>/dev/null | tr '\n' ' ' || true)
-		fail "round $round: pid $old was killed and no new process was running 10 seconds later ($UNIT: ${state:-unknown})"
+		fail "round $round: pid $old was killed and no new process was running within about 10 seconds ($UNIT: ${state:-unknown})"
 		break
 	fi
 	if runs_helper "$new"; then

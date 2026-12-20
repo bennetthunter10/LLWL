@@ -27,6 +27,8 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 # shellcheck source=../../../lib/task-common.sh
 source "$HERE/../../../lib/task-common.sh"
+# shellcheck source=lib.sh
+source "$HERE/lib.sh"
 
 KEY=vm.swappiness
 PROC=/proc/sys/vm/swappiness
@@ -37,35 +39,6 @@ NOTE=swappiness-original=
 need_linux
 need_root
 need_cmd sysctl
-need_cmd awk
-
-# files_setting_key -- every sysctl configuration file that sets vm.swappiness,
-# one per line. The directories systemd-sysctl and "sysctl --system" read.
-files_setting_key() {
-	local f
-	for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf \
-		/usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf /lib/sysctl.d/*.conf; do
-		[[ -f $f ]] || continue
-		if grep -Eqs '^[[:space:]]*vm[./]swappiness[[:space:]]*=' -- "$f"; then
-			printf '%s\n' "$f"
-		fi
-	done
-}
-
-# recorded_original -- the value this task's note holds, or nothing. Read only
-# from a manifest that is trusted.
-recorded_original() {
-	local m
-	m=$(task_manifest_file)
-	[[ -f $m ]] || return 0
-	task_manifest_trusted "$m" || return 0
-	awk -v id="${EXAM_TASK_ID:-standalone}" -v pre="$NOTE" '
-		$1 == id && $2 == "note" && index($3, pre) == 1 && substr($3, length(pre) + 1) ~ /^[0-9]+$/ {
-			v = substr($3, length(pre) + 1)
-		}
-		END { if (v != "") print v }
-	' "$m"
-}
 
 # ---------------------------------------------------------------------------
 # What here is already somebody else's? Decided before anything is changed.
@@ -80,6 +53,11 @@ if task_manifest_has path "$CONF" && task_path_allowed "$CONF" && task_parent_is
 fi
 others=$(files_setting_key)
 if [[ -n $others ]]; then
+	if task_note_get "$NOTE" >/dev/null; then
+		# This task has planted before in this session: what sets the key now is
+		# most likely the fix the earlier run left in a file the task does not own.
+		die "vm.swappiness is set in: $(tr '\n' ' ' <<<"$others"). This task has been planted here before, so that is probably the fix it left in a file it did not create. Remove that setting, then start the task again."
+	fi
 	die "vm.swappiness is already set on disk in: $(tr '\n' ' ' <<<"$others"). There would be nothing to fix, so the task cannot run on this machine."
 fi
 
@@ -87,8 +65,8 @@ fi
 # The original value, on record before the kernel is touched.
 # ---------------------------------------------------------------------------
 
-original=$(recorded_original)
-if [[ -z $original ]]; then
+original=$(task_note_get "$NOTE" || true)
+if ! [[ $original =~ ^[0-9]+$ ]]; then
 	original=$(<"$PROC")
 	[[ $original =~ ^[0-9]+$ ]] || die "could not read the current $KEY from $PROC (got '$original')."
 	if ((original == TARGET)); then

@@ -1800,6 +1800,36 @@ done' EXAM_TASK_ID=t1
 		"1|3" "$(tt_rc)|$(wc -l <"$m" | tr -d ' ')"
 }
 
+# task_note_get PREFIX: the value of this task's newest note that starts with
+# PREFIX, from a manifest that is trusted. A prefix is text, never a pattern.
+test_note_get() {
+	tt_new
+	tt_write_mf "t1 note orig=20" "t2 note orig=99" "t1 note orig=30" "t1 note other=5" "t1 path /x/llwl-exam-a" "t1 note a.c=1" "standalone note orig=7"
+	tt_eval $'task_note_get orig=' EXAM_TASK_ID=t1
+	assert_eq "task_note_get: the newest of this task's notes with that prefix, not another task's" "0|30" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_note_get other=' EXAM_TASK_ID=t1
+	assert_eq "task_note_get: a different prefix finds its own note" "0|5" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_note_get nothing=' EXAM_TASK_ID=t1
+	assert_eq "task_note_get: no such note is rc 1 and prints nothing" "1|" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_note_get "a.c="' EXAM_TASK_ID=t1
+	assert_eq "task_note_get: the prefix is literal text (the dot is a dot)" "0|1" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_note_get "a?c="' EXAM_TASK_ID=t1
+	assert_eq "task_note_get: a glob character in the prefix matches nothing" "1|" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_note_get "/x/llwl"' EXAM_TASK_ID=t1
+	assert_eq "task_note_get: only note lines count, not a path line with the same text" "1|" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_note_get orig=' EXAM_TASK_ID=t
+	assert_eq "task_note_get: an id that is only a prefix of the owner does not match" "1|" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_note_get orig='
+	assert_eq "task_note_get: without EXAM_TASK_ID the owner is 'standalone'" "0|7" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_note_get ""' EXAM_TASK_ID=t1
+	assert_eq "task_note_get: an empty prefix is refused" "1|" "$(tt_rc)|$(tt_out)"
+	tt_eval $'task_note_get orig=' EXAM_TASK_ID=t1 EXAM_FAKE_EUID=99999
+	assert_eq "task_note_get: a manifest that is not trusted is not believed" "1|" "$(tt_rc)|$(tt_out)"
+	tt_new
+	tt_eval $'task_note_get orig=' EXAM_TASK_ID=t1
+	assert_eq "task_note_get: no manifest at all is rc 1, not an error" "1|" "$(tt_rc)|$(tt_out)"
+}
+
 # A unit whose file a learner removed (and daemon-reloaded) while it was running
 # is still active, as not-found. disable --now cannot stop it; stop by name can.
 test_teardown_standard_stops_unit_whose_file_is_gone() {
@@ -2190,6 +2220,7 @@ test_teardown_standard_tolerates_what_is_gone
 test_teardown_standard_user_home_gate
 test_teardown_standard_cleans_up_when_empty
 test_manifest_has_and_claim
+test_note_get
 test_teardown_standard_stops_unit_whose_file_is_gone
 test_session_end_survives_a_closed_stdout
 test_session_start_creates_private_manifest

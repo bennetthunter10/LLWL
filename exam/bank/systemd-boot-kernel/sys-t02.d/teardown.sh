@@ -20,6 +20,8 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 # shellcheck source=../../../lib/task-common.sh
 source "$HERE/../../../lib/task-common.sh"
+# shellcheck source=lib.sh
+source "$HERE/lib.sh"
 
 KEY=vm.swappiness
 PROC=/proc/sys/vm/swappiness
@@ -28,36 +30,9 @@ NOTE=swappiness-original=
 need_linux
 need_root
 need_cmd sysctl
-need_cmd awk
 
-# recorded_original -- the value this task's note holds, or nothing. Read only
-# from a manifest that is trusted: anything else is somebody's say-so.
-recorded_original() {
-	local m
-	m=$(task_manifest_file)
-	[[ -f $m ]] || return 0
-	task_manifest_trusted "$m" || return 0
-	awk -v id="${EXAM_TASK_ID:-standalone}" -v pre="$NOTE" '
-		$1 == id && $2 == "note" && index($3, pre) == 1 && substr($3, length(pre) + 1) ~ /^[0-9]+$/ {
-			v = substr($3, length(pre) + 1)
-		}
-		END { if (v != "") print v }
-	' "$m"
-}
-
-# files_setting_key -- every sysctl configuration file that sets vm.swappiness.
-files_setting_key() {
-	local f
-	for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf \
-		/usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf /lib/sysctl.d/*.conf; do
-		[[ -f $f ]] || continue
-		if grep -Eqs '^[[:space:]]*vm[./]swappiness[[:space:]]*=' -- "$f"; then
-			printf '%s\n' "$f"
-		fi
-	done
-}
-
-original=$(recorded_original)
+original=$(task_note_get "$NOTE" || true)
+[[ $original =~ ^[0-9]+$ ]] || original=""
 rc=0
 
 # The kernel first: it is the one thing here that outlives the machine's files.

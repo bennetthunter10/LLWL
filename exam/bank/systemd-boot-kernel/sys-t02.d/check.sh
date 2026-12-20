@@ -4,11 +4,16 @@
 #
 # Behavioural: the running value is not evidence, because that is what the
 # planted state already has. So it knocks the running value away (to 0), has
-# the system load its sysctl configuration from disk the way a boot does
-# ("sysctl --system"), and reads the value back. Only a setting that is in a
-# file that loader reads gets back to 10. A fix in /etc/sysctl.d, in
-# /etc/sysctl.conf, or anywhere else it reads passes; a runtime "sysctl -w"
-# does not.
+# the system load its sysctl configuration from disk ("sysctl --system"), and
+# reads the value back. Only a setting that is in a file that loader reads gets
+# back to 10; a runtime "sysctl -w" does not.
+#
+# The loader also reads /run/sysctl.d, which is empty after a boot, and follows
+# symlinks, so a file in /run or a link into /tmp would pass that test and still
+# not survive a reboot. So the value read back is not enough: some file in the
+# directories that exist at boot, whose real path is not in /run, /tmp or
+# /dev/shm, has to set it to 10 as well. Any file name in /etc/sysctl.d,
+# /etc/sysctl.conf and the library directories count.
 #
 # The key is kernel-global, so the value found on arrival is put back however
 # this script ends: normally, on an error, or on Ctrl-C, SIGTERM or SIGHUP. Only
@@ -19,6 +24,8 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 # shellcheck source=../../../../exercises/lib/common.sh
 source "$HERE/../../../../exercises/lib/common.sh"
+# shellcheck source=lib.sh
+source "$HERE/lib.sh"
 
 KEY=vm.swappiness
 PROC=/proc/sys/vm/swappiness
@@ -33,6 +40,9 @@ if ! sudo -n true 2>/dev/null; then
 	info "This checker has to change a kernel setting and reload the system's settings, so it needs sudo once."
 	sudo -v || die "no sudo available"
 fi
+
+# Files in /etc/sysctl.d may be mode 0600; the library reads them through this.
+SYSCTL_READ_PREFIX=(sudo -n)
 
 arrival=$(<"$PROC")
 [[ $arrival =~ ^[0-9]+$ ]] || die "could not read $KEY from $PROC (got '$arrival')"
@@ -60,10 +70,12 @@ fi
 sudo -n sysctl --system >/dev/null 2>&1 || true
 
 after=$(<"$PROC")
-if [[ $after == "$TARGET" ]]; then
-	pass "after the settings are loaded from disk, $KEY is $TARGET"
+if [[ $after != "$TARGET" ]]; then
+	fail "after the settings are loaded from disk, $KEY reads $after, not $TARGET: it would not be $TARGET after a reboot"
+elif where=$(persistent_setting_for "$TARGET"); then
+	pass "after the settings are loaded from disk, $KEY is $TARGET (set in $where, which a reboot keeps)"
 else
-	fail "after the settings are loaded from disk, $KEY reads $after, not $TARGET: a boot would not give $TARGET"
+	fail "$KEY is $TARGET after the settings are loaded, but nothing that is still there after a reboot sets it: it would not survive one"
 fi
 
 finish
