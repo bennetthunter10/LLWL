@@ -24,6 +24,7 @@ exam/exam.sh -h                       # the flag list
 exam/exam.sh --count 10 --topics networking,storage    # a short one; add --scope new, --seed 42, ...
 exam/exam.sh --missed                                  # quiz yourself on what you got wrong before
 exam/exam.sh review exam/results/2026-12-20-live-9.tsv # replay one run's misses (use your own file)
+exam/exam.sh cleanup                                   # undo hands-on tasks an unfinished exam left set up
 ```
 
 | Mode | Who | While you answer | At the end |
@@ -128,13 +129,23 @@ thing **works**, so there is no number to edit your way past it. What it touches
   - The Docker tasks label what they create (`llwl.exam=<id>`) and remove only that. An image you
     build in `con-t01` is **kept**: teardown prints the `sudo docker rmi` command, yours to run.
 - If something with the same name is already there, the task says so and is skipped; it never adopts it.
+  If an earlier exam did not finish, the message points you at `exam/exam.sh cleanup` (below).
   Teardown runs when the exam ends, whether you finish, hit an error or press Ctrl-C (not after each task).
 - Setup and teardown use `sudo`, so the first task asks for your password. Most checks need `sudo` too
   (to look at other accounts, units or Docker) and ask again if your ticket has expired. The checks
   still run as you. The runner **refuses to run as root**: never use `sudo exam/exam.sh`.
 
-If the machine died mid-exam, do not just re-run it: setup does not recognise the leftovers as its own
-and skips the task. Run each task's teardown against the old manifest instead (or ask me):
+If the machine died mid-exam (a crash, power lost, `kill -9`, or the terminal closed while teardown
+waited for your password), the next exam cleans up first: it says `An exam that did not finish
+(session N) left <tasks> set up; cleaning that up first.` and tears those tasks down. To do just that
+step, run:
+
+```bash
+exam/exam.sh cleanup        # as your normal user, like the exam
+```
+
+If it cannot finish, it says which manifest it kept, and why. Then run each task's teardown against
+that manifest by hand (or ask me):
 
 ```bash
 sudo cat /var/lib/llwl-exam/session-<number>.manifest   # the first word of each line is a task id

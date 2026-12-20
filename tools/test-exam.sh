@@ -2440,6 +2440,160 @@ test_run_sigint_while_check_is_running() {
 }
 
 # ---------------------------------------------------------------------------
+# Recovering what an exam that never finished left behind (task_recover_stale,
+# exam.sh cleanup). A dead session is one whose pid no longer runs.
+# ---------------------------------------------------------------------------
+
+# tt_stale_mf DIR PID LINE... -- a session manifest for PID in DIR, mode 600.
+tt_stale_mf() {
+	local dir=$1 pid=$2
+	shift 2
+	mkdir -p "$dir"
+	printf '%s\n' "$@" >"$dir/session-$pid.manifest"
+	chmod 600 "$dir/session-$pid.manifest"
+}
+
+# tt_dead_pid -- the pid of a process that has already exited.
+tt_dead_pid() {
+	local p
+	(exit 0) &
+	p=$!
+	wait "$p" || true
+	printf '%s\n' "$p"
+}
+
+test_recover_stale_dead_session() {
+	local s dpid
+	tt_new
+	tt_mk_task a
+	tt_mk_task b
+	s=$TT/llwl-exam-st
+	dpid=$(tt_dead_pid)
+	mkdir -p "$s/a" "$s/b"
+	tt_stale_mf "$s" "$dpid" "a path $s/a" "b path $s/b" "a note x=1"
+	tt_eval $'rc=0; task_recover_stale || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank"
+	assert_eq "recover: a dead session's tasks are torn down newest first, with that manifest" \
+		"rc=0|teardown b|teardown a|no|no" \
+		"$(grep '^rc=' "$TT/stdout")|$(grep '^teardown' "$TT/log" | tr '\n' '|' | sed 's/|$//')|$(tt_exists "$s/a")|$(tt_exists "$s/b")"
+	assert_eq "recover: says what it found, and the manifest and state dir are gone" \
+		"yes|no" "$(tt_has "An exam that did not finish (session $dpid) left b a set up; cleaning that up first.")|$(tt_exists "$s")"
+}
+
+test_recover_stale_leaves_live_and_own_sessions() {
+	local s lpid
+	tt_new
+	tt_mk_task a
+	s=$TT/llwl-exam-st
+	mkdir -p "$s/a"
+	sleep 30 &
+	lpid=$!
+	tt_stale_mf "$s" "$lpid" "a path $s/a"
+	tt_eval $'rc=0; task_recover_stale || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank"
+	kill "$lpid" 2>/dev/null || true
+	wait "$lpid" 2>/dev/null || true
+	assert_eq "recover: a session whose pid still runs is left alone, with a note" \
+		"rc=0|0|yes|yes|yes" \
+		"$(grep '^rc=' "$TT/stdout")|$(grep -c '^teardown' "$TT/log" || true)|$(tt_exists "$s/a")|$(tt_exists "$s/session-$lpid.manifest")|$(tt_has 'still running')"
+	rm -f "$s/session-$lpid.manifest"
+	tt_eval $'printf "a path %s\\n" "$EXAM_STATE_DIR/a" >"$EXAM_STATE_DIR/session-$$.manifest"
+chmod 600 "$EXAM_STATE_DIR/session-$$.manifest"
+rc=0; task_recover_stale || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank"
+	assert_eq "recover: this shell's own session manifest is skipped" \
+		"rc=0|0|yes" "$(grep '^rc=' "$TT/stdout")|$(grep -c '^teardown' "$TT/log" || true)|$(tt_exists "$s/a")"
+}
+
+test_recover_stale_refuses_untrusted_and_unknown() {
+	local s dpid
+	tt_new
+	tt_mk_task a
+	s=$TT/llwl-exam-st
+	dpid=$(tt_dead_pid)
+	mkdir -p "$s/a"
+	tt_stale_mf "$s" "$dpid" "a path $s/a"
+	chmod 660 "$s/session-$dpid.manifest"
+	tt_eval $'rc=0; task_recover_stale || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank"
+	assert_eq "recover: a group-writable manifest is refused, nothing torn down, the file kept, cleanup named" \
+		"rc=1|0|yes|yes|yes|yes" \
+		"$(grep '^rc=' "$TT/stdout")|$(grep -c '^teardown' "$TT/log" || true)|$(tt_exists "$s/a")|$(tt_exists "$s/session-$dpid.manifest")|$(tt_err_has 'writable by group')|$(tt_err_has 'exam/exam.sh cleanup')"
+	chmod 600 "$s/session-$dpid.manifest"
+	tt_eval $'rc=0; task_recover_stale || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank" EXAM_FAKE_EUID=0
+	assert_eq "recover: a manifest that is not root's (EXAM_FAKE_EUID=0) is refused and kept" \
+		"rc=1|0|yes" "$(grep '^rc=' "$TT/stdout")|$(grep -c '^teardown' "$TT/log" || true)|$(tt_err_has 'not owned by')"
+	tt_stale_mf "$s" "$dpid" "zz path $s/zz" "a path $s/a"
+	tt_eval $'rc=0; task_recover_stale || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank"
+	assert_eq "recover: an id the bank does not know: a warning naming the manifest, which is kept" \
+		"rc=1|yes|yes|yes" \
+		"$(grep '^rc=' "$TT/stdout")|$(tt_err_has "zz")|$(tt_err_has "$s/session-$dpid.manifest")|$(tt_exists "$s/session-$dpid.manifest")"
+	tt_stale_mf "$s" "$dpid" "../x path $s/zz"
+	: >"$TT/log"
+	tt_eval $'rc=0; task_recover_stale || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank"
+	assert_eq "recover: an id that is not a plain word is refused and the manifest kept" \
+		"rc=1|0|yes" "$(grep '^rc=' "$TT/stdout")|$(grep -c '^teardown' "$TT/log" || true)|$(tt_exists "$s/session-$dpid.manifest")"
+	# A path no task may delete: the teardown refuses it, keeps the line, fails.
+	mkdir -p "$TT/outside"
+	tt_stale_mf "$s" "$dpid" "a path $TT/outside"
+	: >"$TT/log"
+	tt_eval $'rc=0; task_recover_stale || rc=$?; echo "rc=$rc"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank"
+	assert_eq "recover: a teardown that fails keeps the manifest and says so" \
+		"rc=1|1|yes|yes" "$(grep '^rc=' "$TT/stdout")|$(grep -c '^teardown' "$TT/log" || true)|$(tt_exists "$s/session-$dpid.manifest")|$(tt_err_has 'did not finish cleanly')"
+}
+
+test_session_start_recovers_stale_first() {
+	local s dpid
+	tt_new
+	tt_mk_task a
+	s=$TT/llwl-exam-st
+	dpid=$(tt_dead_pid)
+	mkdir -p "$s/a"
+	tt_stale_mf "$s" "$dpid" "a path $s/a"
+	tt_eval $'task_session_start; echo "m=$EXAM_MANIFEST"' EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank"
+	assert_eq "session start: an earlier dead session is torn down first, then the new manifest is made" \
+		"0|teardown a|no|no|yes" \
+		"$(tt_rc)|$(tt_log)|$(tt_exists "$s/a")|$(tt_exists "$s/session-$dpid.manifest")|$(tt_exists "$(sed -n 's/^m=//p' "$TT/stdout")")"
+}
+
+test_setup_failure_points_at_cleanup() {
+	local s lpid
+	tt_new
+	tt_mk_task a
+	s=$TT/llwl-exam-st
+	printf '\n' >"$TT/in"
+	tt_eval "$TT_RUN_A" EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank" T_FAIL_SETUP=a
+	assert_eq "setup failing with no leftover manifest: one line, no pointer at cleanup" \
+		"rc=3 id=a|yes|no" "$(grep '^rc=' "$TT/stdout")|$(tt_has 'setting up this task failed.')|$(tt_has 'exam/exam.sh cleanup')"
+	sleep 30 &
+	lpid=$!
+	tt_stale_mf "$s" "$lpid" "a path $s/a"
+	tt_eval "$TT_RUN_A" EXAM_STATE_DIR="$s" EXAM_BANK="$TT/bank" T_FAIL_SETUP=a
+	kill "$lpid" 2>/dev/null || true
+	wait "$lpid" 2>/dev/null || true
+	assert_eq "setup failing while another session's manifest is there: it points at exam/exam.sh cleanup" \
+		"rc=3 id=a|yes" "$(grep '^rc=' "$TT/stdout")|$(tt_has 'run exam/exam.sh cleanup, then start the exam again')"
+}
+
+test_run_cleanup_subcommand() {
+	local s dpid
+	run_exam "" EXAM_FAKE_ROOT=1 cleanup
+	assert_eq "exam.sh cleanup as root: refused, exit 1" "1|yes" "$(r_rc)|$(r_err_has 'not with sudo')"
+	run_exam "" EXAM_UNAME=Darwin cleanup
+	assert_eq "exam.sh cleanup off Linux: refused, exit 2" "2|yes" "$(r_rc)|$(r_err_has 'Linux')"
+	run_exam "" cleanup extra
+	assert_eq "exam.sh cleanup takes no arguments" "2" "$(r_rc)"
+	tt_new
+	tt_mk_task a
+	s=$TT/llwl-exam-st
+	dpid=$(tt_dead_pid)
+	mkdir -p "$s/a"
+	tt_stale_mf "$s" "$dpid" "a path $s/a"
+	run_exam "" EXAM_TASK_LIB="$TASKLIB" EXAM_BANK="$TT/bank" EXAM_STATE_DIR="$s" RUN_PRIV= \
+		PATH="$TSTUB:$PATH" TT_LOG="$TT/log" STUB_DB="$TT/db" TASK_COMMON="$TASKCOMMON" cleanup
+	assert_eq "exam.sh cleanup: tears down the dead session, exit 0, nothing left" \
+		"0|teardown a|yes|no" "$(r_rc)|$(tt_log)|$(r_has "An exam that did not finish (session $dpid) left a set up; cleaning that up first.")|$(tt_exists "$s")"
+	run_exam "" EXAM_TASK_LIB="$TASKLIB" EXAM_BANK="$TT/bank" EXAM_STATE_DIR="$s" RUN_PRIV= cleanup
+	assert_eq "exam.sh cleanup with nothing to do: exit 0 and says so" "0|yes" "$(r_rc)|$(r_has 'Nothing to clean up: no exam was left unfinished.')"
+}
+
+# ---------------------------------------------------------------------------
 
 test_q_field_first_colon
 test_q_field_crlf
@@ -2570,5 +2724,11 @@ test_teardown_standard_user_home_gate_symlinks_and_slashes
 test_manifest_ownership_and_mode_checked
 test_session_start_refuses_untrusted_existing_manifest
 test_non_ascii_paths_refused
+test_recover_stale_dead_session
+test_recover_stale_leaves_live_and_own_sessions
+test_recover_stale_refuses_untrusted_and_unknown
+test_session_start_recovers_stale_first
+test_setup_failure_points_at_cleanup
+test_run_cleanup_subcommand
 
 if finish; then exit 0; else exit 1; fi

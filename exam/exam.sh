@@ -6,6 +6,7 @@
 #                  [--scope taught|new] [--difficulty 1-3] [--type mc,task,written]
 #                  [--seed N] [--missed]
 #     exam/exam.sh review RESULTS.tsv
+#     exam/exam.sh cleanup
 #
 # Answers are read from standard input, so a test can pipe them in. Run it as
 # your normal user: it never needs root and refuses to run as root. It makes no
@@ -60,6 +61,7 @@ usage() {
 	cat <<'USAGE'
 Usage: exam.sh [flags]
        exam.sh review RESULTS.tsv
+       exam.sh cleanup
 
 Flags:
   --mode open|closed|live   open: notes allowed, feedback after every answer (default)
@@ -75,6 +77,7 @@ Flags:
   -h, --help                this text
 
 exam.sh review RESULTS.tsv replays every miss from an earlier run.
+exam.sh cleanup tears down hands-on tasks an exam that did not finish left set up.
 USAGE
 }
 
@@ -555,6 +558,31 @@ review_main() {
 	review_rows "$1" misses
 }
 
+# cleanup_main -- exam.sh cleanup: tear down what an exam that never finished
+# (kill -9, a crash, power lost) left set up. Exit 0 when nothing is left over.
+cleanup_main() {
+	(($# == 0)) || usage_error "cleanup takes no arguments"
+	refuse_root
+	if [[ ${EXAM_UNAME:-$(uname -s)} != Linux ]]; then
+		printf 'exam.sh: cleanup is for Linux, where hands-on tasks run\n' >&2
+		exit 2
+	fi
+	need_bank
+	export EXAM_BANK
+	if ! declare -F task_recover_stale >/dev/null; then
+		die "the hands-on task runtime is missing, so there is nothing it could clean up"
+	fi
+	if ! task_state_dir_ok; then
+		die "EXAM_STATE_DIR is not a directory this exam may use: '$EXAM_STATE_DIR'"
+	fi
+	if ! task_recover_stale; then exit 1; fi
+	if ((TASK_STALE_FOUND == 0)); then
+		info "Nothing to clean up: no exam was left unfinished."
+	else
+		info "Done: everything those exams set up is gone."
+	fi
+}
+
 # ---------------------------------------------------------------------------
 # The end of a run
 # ---------------------------------------------------------------------------
@@ -613,6 +641,11 @@ main() {
 	if [[ ${1:-} == review ]]; then
 		shift
 		review_main "$@"
+		return 0
+	fi
+	if [[ ${1:-} == cleanup ]]; then
+		shift
+		cleanup_main "$@"
 		return 0
 	fi
 	parse_args "$@"
