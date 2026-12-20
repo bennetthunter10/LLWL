@@ -1567,6 +1567,27 @@ test_teardown_standard_leaves_other_tasks_alone() {
 		"$(tt_rc)|$(tt_exists "$s/a")|$(tt_exists "$s/b")|$(tt_mf)|$(wc -l <"$TT/db/passwd" | tr -d ' ')|$(tt_log)"
 }
 
+# The manifest is rewritten into a new file that is renamed over the old one, so
+# a kill half way leaves either the old manifest or the new one, never a
+# truncated one. A read-only manifest file in a writable directory shows it: the
+# rename works where truncating in place could not, and the inode changes.
+test_teardown_standard_rewrites_manifest_atomically() {
+	local s m before
+	tt_new
+	s=$TT/state
+	m=$s/session.manifest
+	mkdir -p "$s/a"
+	tt_write_mf "t2 note keep" "t1 path $s/a" "t3 note also"
+	chmod 400 "$m"
+	before=$(ls -i "$m" | awk '{ print $1 }')
+	tt_teardown t1
+	assert_eq "rewrite: rc 0, only t1's line went, the others kept in order" \
+		"0|no|t2 note keep|t3 note also" "$(tt_rc)|$(tt_exists "$s/a")|$(tt_mf)"
+	assert_eq "rewrite: a new file (inode changed), mode 600, no temporary file left beside it" \
+		"yes|1|0" \
+		"$([[ $(ls -i "$m" | awk '{ print $1 }') != "$before" ]] && echo yes || echo no)|$(find "$m" -maxdepth 0 -perm 600 | wc -l | tr -d ' ')|$(find "$s" -name '*.new.*' | wc -l | tr -d ' ')"
+}
+
 test_teardown_standard_never_deletes_through_a_mount() {
 	local s
 	tt_new
@@ -1803,7 +1824,7 @@ STUB
 		tt_teardown t1 LC_ALL="$loc" STUB_MOUNTS="$TT/mounts" PATH="$TTBASE/bin-rm:$TSTUB:$PATH"
 		assert_eq "[$loc] a path entry with non-ASCII bytes: refused, rc 1, directory left, no rm, both lines kept" \
 			"1|yes|0|2" \
-			"$(tt_rc)|$(tt_exists "$s/café/sub")|$(grep -c '^rm ' "$TT/log" || true)|$(wc -l <"$s/session.manifest" | tr -d ' ')"
+			"$(tt_rc)|$(tt_exists "$s/café/sub")|$(grep -c '^rm .*caf' "$TT/log" || true)|$(wc -l <"$s/session.manifest" | tr -d ' ')"
 		for p in "$s/café" "$s/café/"; do
 			printf 'llwl-exam-u1:x:900:900::%s:/bin/sh\n' "$p" >"$TT/db/passwd"
 			: >"$TT/log"
@@ -2690,6 +2711,7 @@ test_manifest_add_lines_and_rejects
 test_teardown_standard_removes_allowed_entries
 test_teardown_standard_refuses_tampered_manifest
 test_teardown_standard_leaves_other_tasks_alone
+test_teardown_standard_rewrites_manifest_atomically
 test_teardown_standard_never_deletes_through_a_mount
 test_teardown_standard_findmnt_unavailable_refuses
 test_teardown_standard_symlinks

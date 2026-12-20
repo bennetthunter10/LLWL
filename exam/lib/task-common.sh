@@ -485,7 +485,7 @@ _task_drop_group() {
 # dealt with, 1 if not. When no lines remain the manifest is removed, and then
 # the state directory if it is empty.
 task_teardown_standard() {
-	local id=${EXAM_TASK_ID:-standalone} m line rest kind value i n=0 rc units=0
+	local id=${EXAM_TASK_ID:-standalone} m line rest kind value i n=0 rc units=0 tmp
 	local refused=0 failed=0
 	local lines=() gone=()
 	m=$(task_manifest_file)
@@ -544,13 +544,25 @@ task_teardown_standard() {
 		systemctl daemon-reload >/dev/null 2>&1 || warn "systemctl daemon-reload failed"
 	fi
 	# Rewrite the manifest without what was dealt with, keeping the rest in order.
+	# Into a new file beside it (mode 600, never through something already
+	# there), then renamed over it: a kill half way leaves the old manifest or the
+	# new one whole, never one that has lost the other tasks' lines.
 	if ((n > 0)) && [[ -f $m && ! -L $m ]]; then
-		: >"$m"
-		for ((i = 0; i < n; i++)); do
-			[[ -z ${gone[i]:-} ]] || continue
-			[[ -n ${lines[i]//[[:space:]]/} ]] || continue
-			printf '%s\n' "${lines[i]}" >>"$m"
-		done
+		tmp=$m.new.$$
+		rm -f -- "$tmp"
+		if ! (
+			umask 077
+			set -o noclobber
+			for ((i = 0; i < n; i++)); do
+				[[ -z ${gone[i]:-} ]] || continue
+				[[ -n ${lines[i]//[[:space:]]/} ]] || continue
+				printf '%s\n' "${lines[i]}"
+			done >"$tmp"
+		) || ! mv -f -- "$tmp" "$m"; then
+			rm -f -- "$tmp"
+			warn "$id: could not rewrite $m; it still lists what was removed"
+			return 1
+		fi
 	fi
 	task_state_cleanup
 	if ((refused + failed > 0)); then
