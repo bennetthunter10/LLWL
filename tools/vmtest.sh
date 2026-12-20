@@ -145,6 +145,8 @@ SELFTEST_CATALOGUE=(
 	'leak-export|after-teardown|export a directory to a documentation-range CIDR through a drop-in in /etc/exports.d named selftest-export.exports, not llwl-anything, so no LEFTOVER_GLOBS entry sees it and only the export source can'
 	'leak-container|after-teardown|create a stopped container named selftest-container from alpine:3. The name is not llwl-anything, so step 0 would never reap it as a stale lab object and only the container source can see it'
 	'leak-task|after-teardown|leave a file in the exam task state directory, /var/lib/llwl-exam/selftest-leak, the way a task whose teardown forgets part of its manifest does. Only the leftover sweep can see it: the task runtime removes its own manifest and state directory, so nothing is expected to remain there'
+	'leak-sysctl|after-teardown|change vm.swappiness to a value it did not have, the way an exam task whose teardown forgets to put a kernel setting back does. It is kernel state, not a file, so no path glob and no name database can see it; only the swappiness source can. The value is put back on every path'
+	'leak-sysctl-file|after-teardown|leave a comment-only file in /etc/sysctl.d named llwl-selftest.conf, the way a task whose teardown forgets the sysctl drop-in it was given. It sets nothing; only the leftover sweep can see it'
 	'widen-group|after-teardown|add an existing account to an existing group, which creates no file anywhere and shows up only as a changed member roster'
 )
 
@@ -212,6 +214,12 @@ selftest_cleanup() {
 	# call fails and is swallowed. The image is left alone; images are out
 	# of scope.
 	VM_ROOT docker rm --force selftest-container >/dev/null 2>&1 || true
+	# The sysctl sabotage changed a kernel setting that the whole Mac shares, so
+	# it goes back to what was read just before, not to a guess.
+	if [[ -n ${SELFTEST_SWAPPINESS_WAS:-} ]]; then
+		VM_ROOT sysctl -w "vm.swappiness=$SELFTEST_SWAPPINESS_WAS" >/dev/null 2>&1 || true
+	fi
+	VM_ROOT rm -f /etc/sysctl.d/llwl-selftest.conf >/dev/null 2>&1 || true
 	# The one file, then rmdir and never rm -rf: a directory with anything
 	# else in it is somebody's state and stays.
 	VM_ROOT rm -f /var/lib/llwl-exam/selftest-leak >/dev/null 2>&1 || true
@@ -324,6 +332,19 @@ fire_sabotage() {
 		VM_ROOT mkdir -p /var/lib/llwl-exam
 		VM_ROOT touch /var/lib/llwl-exam/selftest-leak
 		;;
+	leak-sysctl)
+		# Read first and kept in a variable, so that the cleanup puts back what
+		# was really there. The new value is the old one plus 7, modulo 100:
+		# always valid, and never the same as the old.
+		SELFTEST_SWAPPINESS_WAS=$(VM cat /proc/sys/vm/swappiness)
+		VM_ROOT sysctl -w "vm.swappiness=$(((SELFTEST_SWAPPINESS_WAS + 7) % 100))" >/dev/null
+		;;
+	leak-sysctl-file)
+		# Comment only: the point is a file whose name matches the sweep, not a
+		# setting. Named llwl-selftest, not llwl-exam-anything, so that it proves
+		# the glob and not a task's own name.
+		VM_ROOT bash -c 'printf "# llwl selftest marker, sets nothing\n" >/etc/sysctl.d/llwl-selftest.conf'
+		;;
 	widen-group)
 		# games, not sudo or docker. The mechanism being tested is "an account
 		# joined a group that already existed", and it is identical whichever
@@ -433,6 +454,13 @@ SOURCES=(
 	# leak-container was watched reaching this source as a NOTE before it was
 	# promoted.
 	'container|fail|{ docker ps --all --format "ctr {{.Names}}"; docker network ls --format "net {{.Name}}" | grep -vx -e "net bridge" -e "net host" -e "net none"; } 2>/dev/null | sort'
+	# A kernel setting an exam task changes, and must put back. vm.swappiness
+	# is global to the kernel, so machines that share one kernel share it, and
+	# no file or name database shows a change to it. Written with sed on the
+	# file, not printf with a command substitution, so that there is no dollar
+	# for the machine's shell to expand (see sudoersd above). Fail mode: it was
+	# watched reaching this source as a NOTE (leak-sysctl, exit 1) first.
+	'swappiness|fail|sed "s/^/vm.swappiness=/" /proc/sys/vm/swappiness'
 	# Unanchored llwl, not ^llwl: a mount unit's name is derived from its
 	# mountpoint (srv-llwl\x2dstorage-alpha.mount), so the lab's name lands in
 	# the middle of the unit name. The cut runs before the grep so the match
@@ -564,6 +592,10 @@ LEFTOVER_GLOBS=(
 	# the thing being matched, so this cannot reach anything else.
 	'/etc/systemd/system/*/*llwl*'
 	'/etc/sudoers.d/llwl-*'
+	# A sysctl drop-in a task was told to write (an exam task's must be named
+	# llwl-exam-*, so this is as narrow as the allow-list makes it). A name
+	# can start with a priority number, so the glob has no anchor at the start.
+	'/etc/sysctl.d/*llwl*'
 )
 
 # Hand-maintained, and meant to shrink. Each line is a kind of state a lab

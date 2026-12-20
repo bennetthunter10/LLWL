@@ -128,6 +128,15 @@ It leaves `/var/lib/llwl-exam/selftest-leak` after teardown, and only the leftov
 It was watched going blind (exit 1, `SELFTEST FAIL`) with both `/var/lib/llwl-exam` and
 `/var/lib/llwl-*` removed from `LEFTOVER_GLOBS`, and caught by either one alone.
 
+Two more are for exam tasks that touch the kernel or `/etc/sysctl.d`:
+
+- `leak-sysctl` changes `vm.swappiness` after teardown. That setting is kernel state, shared by every
+  machine on the same kernel and visible to no file listing, so the `swappiness` source (enforced) is
+  the only thing that can see it. The value is read first and put back on every path. The source was
+  watched blind in note mode (exit 1, `SELFTEST FAIL`) and caught once promoted to `fail`.
+- `leak-sysctl-file` leaves a comment-only `/etc/sysctl.d/llwl-selftest.conf`. It was watched going
+  blind (exit 1) with `/etc/sysctl.d/*llwl*` removed from `LEFTOVER_GLOBS`, and caught with it.
+
 Run `LLWL_SELFTEST=list tools/vmtest.sh lab1` (or any unknown name) to see the catalogue. **A new
 assertion is not finished until a sabotage has been seen defeating it and then caught by it.**
 
