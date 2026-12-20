@@ -5,7 +5,8 @@
 #     task_session_start     before the first task: clean up after any exam that
 #                            never finished, then make the session manifest
 #     task_run QFILE         one task: set it up, wait for Enter, check it
-#     task_session_end       on every way out: tear every started task down
+#     task_finish            after its verdict: tear that task down
+#     task_session_end       on every way out: tear down every task still set up
 #     task_recover_stale     what exam.sh cleanup runs: the clean-up step alone
 #
 # A task is a directory next to its question, <id>.d/, holding setup.sh,
@@ -32,10 +33,12 @@ source "$EXAM_TASK_LIB_DIR/task-common.sh"
 
 : "${RUN_PRIV=sudo}"
 
-# What this session has started, oldest first (parallel lists), and whether a
-# session is open.
+# What this session has started and not yet torn down, oldest first (parallel
+# lists), the index in them of the task task_run set up last ("" when none),
+# and whether a session is open.
 TASK_STARTED_DIRS=()
 TASK_STARTED_IDS=()
+TASK_CURRENT=""
 TASK_SESSION_ON=0
 
 # _task_priv COMMAND... -- run a command through $RUN_PRIV (a command and its
@@ -182,6 +185,12 @@ _task_stale_help() {
 	warn "its manifest stays at $1. Run exam/exam.sh cleanup to try again, or see \"If the machine died mid-exam\" in exam/README.md for doing it by hand."
 }
 
+# _task_manifest_make MANIFEST -- make the state directory and MANIFEST in it,
+# as root, mode 600, keeping what is already in a manifest that is there.
+_task_manifest_make() {
+	_task_priv bash -c 'umask 077; mkdir -p -- "$1" && : >>"$2" && chmod 600 "$2"' _ "$EXAM_STATE_DIR" "$1"
+}
+
 # task_session_start -- clean up after any earlier exam that never finished,
 # then create the state directory and an empty session manifest in it
 # (root-owned, mode 600), and export its path as EXAM_MANIFEST.
@@ -200,9 +209,7 @@ task_session_start() {
 		warn "not using the existing $manifest: it is not trusted (a symlink, someone else's, or writable by others)."
 		return 1
 	fi
-	if ! _task_priv mkdir -p -- "$EXAM_STATE_DIR" ||
-		! _task_priv bash -c 'umask 077; : >>"$1"' _ "$manifest" ||
-		! _task_priv chmod 600 "$manifest"; then
+	if ! _task_manifest_make "$manifest"; then
 		warn "could not create the task session in $EXAM_STATE_DIR"
 		_task_priv rm -f -- "$manifest" 2>/dev/null || true
 		_task_priv rmdir -- "$EXAM_STATE_DIR" 2>/dev/null || true
@@ -217,6 +224,7 @@ task_session_start() {
 # question, so this prints only what is new.
 task_run() {
 	local qfile=$1 id dir script rc=0 line=""
+	TASK_CURRENT=""
 	if [[ $EUID -eq 0 || ${EXAM_FAKE_ROOT:-0} == 1 ]]; then
 		warn "refusing to run a task as root: its check has to test what you can do."
 		return 3
@@ -242,6 +250,7 @@ task_run() {
 	export EXAM_TASK_ID=$id EXAM_STATE_DIR
 	# On the list before setup runs: a setup that dies halfway still needs its
 	# teardown.
+	TASK_CURRENT=${#TASK_STARTED_DIRS[@]}
 	TASK_STARTED_DIRS[${#TASK_STARTED_DIRS[@]}]=$dir
 	TASK_STARTED_IDS[${#TASK_STARTED_IDS[@]}]=$id
 	if ! _task_as_root "$dir/setup.sh" "$id"; then
@@ -262,7 +271,34 @@ task_run() {
 	((rc == 0)) || return 1
 }
 
-# task_session_end -- tear down every task that was started, newest first, then
+# task_finish -- tear down the task task_run set up last, now that it has its
+# verdict, so what it planted (a broken sudoers rule, a boot-blocking fstab
+# line) does not stay for the rest of the exam. On success it leaves the list
+# and the session manifest is made again if its teardown removed it (the
+# manifest stays until the session ends). On failure, a warning, and the task
+# stays on the list for task_session_end to try again. Returns 0 when there was
+# nothing to do.
+task_finish() {
+	local i=$TASK_CURRENT j
+	local -a dirs=() ids=()
+	TASK_CURRENT=""
+	[[ -n $i ]] && ((TASK_SESSION_ON)) || return 0
+	if [[ ${EXAM_TASK_QUIET:-0} != 1 ]]; then info "Putting back what this task changed."; fi
+	if ! _task_as_root "${TASK_STARTED_DIRS[i]}/teardown.sh" "${TASK_STARTED_IDS[i]}" buffered; then
+		warn "tearing down ${TASK_STARTED_IDS[i]} did not finish cleanly; see above. The exam tries again when it ends."
+		return 1
+	fi
+	for ((j = 0; j < ${#TASK_STARTED_DIRS[@]}; j++)); do
+		((j != i)) || continue
+		dirs[${#dirs[@]}]=${TASK_STARTED_DIRS[j]}
+		ids[${#ids[@]}]=${TASK_STARTED_IDS[j]}
+	done
+	TASK_STARTED_DIRS=(${dirs[@]+"${dirs[@]}"})
+	TASK_STARTED_IDS=(${ids[@]+"${ids[@]}"})
+	_task_manifest_make "$EXAM_MANIFEST" || true
+}
+
+# task_session_end -- tear down every task still set up, newest first, then
 # remove the session manifest and the state directory if they are empty. One
 # failing teardown is reported and the rest still run. A second call does
 # nothing, and so does one when no session was started.

@@ -130,7 +130,9 @@ thing **works**, so there is no number to edit your way past it. What it touches
     build in `con-t01` is **kept**: teardown prints the `sudo docker rmi` command, yours to run.
 - If something with the same name is already there, the task says so and is skipped; it never adopts it.
   If an earlier exam did not finish, the message points you at `exam/exam.sh cleanup` (below).
-  Teardown runs when the exam ends, whether you finish, hit an error or press Ctrl-C (not after each task).
+  Each task is torn down as soon as it has its verdict (in `live`, after you have talked it through),
+  so nothing it planted stays for the rest of the exam. If that teardown fails, or the exam stops
+  first (you finish, hit an error or press Ctrl-C), it runs again when the exam ends.
 - Setup and teardown use `sudo`, so the first task asks for your password. Most checks need `sudo` too
   (to look at other accounts, units or Docker) and ask again if your ticket has expired. The checks
   still run as you. The runner **refuses to run as root**: never use `sudo exam/exam.sh`.

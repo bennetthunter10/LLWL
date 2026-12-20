@@ -23,11 +23,12 @@ EXAM_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$EXAM_DIR/lib/exam-common.sh"
 
 # The hands-on task runtime (exam-task.sh) provides the real versions of these
-# three. Until it is sourced they are stubs, so a run of multiple choice
+# four. Until it is sourced they are stubs, so a run of multiple choice
 # questions works without it. task_run returns 0 for a pass, 1 for a fail and
-# anything else for "could not run".
+# anything else for "could not run"; task_finish tears that task down.
 task_session_start() { return 0; }
 task_session_end() { return 0; }
+task_finish() { return 0; }
 task_run() {
 	info "hands-on tasks are not available in this build."
 	return 3
@@ -430,11 +431,17 @@ ask_task() {
 	*)
 		info "this task could not run (status $rc), skipping it."
 		record skipped - -
+		task_finish || true
 		return 0
 		;;
 	esac
 	record "$result" - -
-	[[ $MODE != closed ]] || return 0
+	# Each task is torn down once it has its verdict (in live mode, once it has
+	# been talked through), not at the end of the exam.
+	if [[ $MODE == closed ]]; then
+		task_finish || true
+		return 0
+	fi
 	if [[ $verdict == PASS ]]; then
 		printf '%s%s%s\n' "$C_GREEN" "$verdict" "$C_OFF"
 	else
@@ -444,8 +451,9 @@ ask_task() {
 		show_why "$Q"
 		show_links "$Q"
 	else
-		ask "Talk me through what you did - press Enter when done."
+		ask "Talk me through what you did - press Enter when done. "
 	fi
+	task_finish || true
 }
 
 ask_written() {

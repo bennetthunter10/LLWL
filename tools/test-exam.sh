@@ -895,7 +895,7 @@ test_run_live_mc_no_feedback_and_replay_line() {
 test_run_live_task_pass_fail_and_pause() {
 	run_exam $'\n' --topics alpha --type task --mode live
 	assert_eq "live: a task shows PASS at once and asks to be talked through" \
-		"yes|yes|0" "$(r_has 'PASS')|$(r_has 'Talk me through what you did - press Enter when done.')|$(r_count '^why:')"
+		"yes|yes|0" "$(r_has 'PASS')|$(r_has 'Talk me through what you did - press Enter when done. ')|$(r_count '^why:')"
 	run_exam $'\n' STUB_TASK_RC=1 --topics alpha --type task --mode live
 	assert_eq "live: a failing task shows FAIL, and the row is wrong" \
 		"yes|fx-t-1 wrong - -" "$(r_has 'FAIL')|$(r_rows_joined)"
@@ -1572,20 +1572,21 @@ test_teardown_standard_leaves_other_tasks_alone() {
 # truncated one. A read-only manifest file in a writable directory shows it: the
 # rename works where truncating in place could not, and the inode changes.
 test_teardown_standard_rewrites_manifest_atomically() {
-	local s m before
+	local s m
 	tt_new
 	s=$TT/state
 	m=$s/session.manifest
 	mkdir -p "$s/a"
 	tt_write_mf "t2 note keep" "t1 path $s/a" "t3 note also"
 	chmod 400 "$m"
-	before=$(ls -i "$m" | awk '{ print $1 }')
+	# A second name for the old file: after a rename it is no longer the manifest.
+	ln "$m" "$TT/old-manifest"
 	tt_teardown t1
 	assert_eq "rewrite: rc 0, only t1's line went, the others kept in order" \
 		"0|no|t2 note keep|t3 note also" "$(tt_rc)|$(tt_exists "$s/a")|$(tt_mf)"
 	assert_eq "rewrite: a new file (inode changed), mode 600, no temporary file left beside it" \
 		"yes|1|0" \
-		"$([[ $(ls -i "$m" | awk '{ print $1 }') != "$before" ]] && echo yes || echo no)|$(find "$m" -maxdepth 0 -perm 600 | wc -l | tr -d ' ')|$(find "$s" -name '*.new.*' | wc -l | tr -d ' ')"
+		"$([[ ! $m -ef $TT/old-manifest ]] && echo yes || echo no)|$(find "$m" -maxdepth 0 -perm 600 | wc -l | tr -d ' ')|$(find "$s" -name '*.new.*' | wc -l | tr -d ' ')"
 }
 
 test_teardown_standard_never_deletes_through_a_mount() {
@@ -2358,7 +2359,7 @@ test_task_run_privilege_only_for_setup_and_teardown() {
 	printf '\n' >"$TT/in"
 	tt_eval "$TT_RUN_A; task_session_end" RUN_PRIV="$TSTUB/fakepriv"
 	assert_eq "RUN_PRIV prefixes setup, teardown and the manifest work, but never check.sh" \
-		"2|3|0" \
+		"2|2|0" \
 		"$(grep -c 'priv env .* bash .*/setup.sh\|priv env .* bash .*/teardown.sh' "$TT/log" || true)|$(grep -c '^priv mkdir\|^priv bash -c' "$TT/log" || true)|$(grep -c '^priv.*check.sh' "$TT/log" || true)"
 }
 
@@ -2494,6 +2495,83 @@ STUB
 	) 2>/dev/null
 	assert_eq "INT to the process group during the final teardown: it still runs to the end, exit 0" \
 		"start|end|end-done|0" "$(tr '\n' '|' <"$STUB_LOG" | sed 's/|$//')|$(cat "$TMP/slow.rc")"
+}
+
+# Each task is torn down as soon as it has its verdict (task_finish): after the
+# verdict in open and closed mode, after the explain-it-back pause in live mode,
+# and straight away when it could not run.
+test_run_task_finish_after_verdict() {
+	local lib=$TMP/stub-task-finish.sh mode rc got=""
+	cat >"$lib" <<'STUB'
+task_session_start() { printf 'start\n' >>"$STUB_LOG"; }
+task_session_end() { printf 'end\n' >>"$STUB_LOG"; }
+task_run() {
+	printf 'run\n' >>"$STUB_LOG"
+	return "${STUB_TASK_RC:-0}"
+}
+task_finish() {
+	printf 'finish\n' >>"$STUB_LOG"
+	echo FINISH-MARK
+}
+STUB
+	for mode in open closed live; do
+		for rc in 0 1 3; do
+			run_exam $'\n' EXAM_TASK_LIB="$lib" STUB_TASK_RC="$rc" --mode "$mode" --topics alpha --type task --seed 1
+			got="$got$mode/$rc:$(tr '\n' ' ' <"$STUB_LOG" | sed 's/ $//');"
+		done
+	done
+	assert_eq "runner: task_finish once per task, after the verdict, before the session ends, in every mode" \
+		"$(for mode in open closed live; do for rc in 0 1 3; do printf '%s/%s:start run finish end;' "$mode" "$rc"; done; done)" "$got"
+	run_exam '' EXAM_TASK_LIB="$lib" --mode live --topics alpha --type task --seed 1
+	assert_eq "live: end of input at the explain-it-back pause: no task_finish, the session end tears it down" \
+		"start run end" "$(tr '\n' ' ' <"$STUB_LOG" | sed 's/ $//')"
+	run_exam $'\n' EXAM_TASK_LIB="$lib" --mode live --topics alpha --type task --seed 1
+	assert_eq "live: task_finish runs after the explain-it-back pause line" \
+		"yes" "$([[ $(r_line 'Talk me through') -gt 0 && $(r_line FINISH-MARK) -gt $(r_line 'Talk me through') ]] && echo yes || echo no)"
+}
+
+test_task_finish_tears_down_now() {
+	tt_new
+	tt_mk_task a
+	tt_mk_task b
+	printf '\n\n' >"$TT/in"
+	tt_eval $'task_session_start
+task_run "$TT_B/alpha/a.q" || true
+echo "after-check"
+task_finish; echo "finish=$?"
+echo "left=${#TASK_STARTED_IDS[@]} manifest=$([[ -f $EXAM_MANIFEST ]] && echo yes || echo no) size=$(wc -c <"$EXAM_MANIFEST" | tr -d \' \') a=$([[ -e $EXAM_STATE_DIR/a ]] && echo yes || echo no)"
+task_run "$TT_B/alpha/b.q" || true
+echo "b=$([[ -e $EXAM_STATE_DIR/b ]] && echo yes || echo no)"
+task_session_end; echo "end=$?"'
+	assert_eq "task_finish: the task is torn down right after its check, and dropped from the list" \
+		"finish=0|left=0 manifest=yes size=0 a=no|b=yes|end=0" \
+		"$(grep '^finish=' "$TT/stdout")|$(grep '^left=' "$TT/stdout")|$(grep '^b=' "$TT/stdout")|$(grep '^end=' "$TT/stdout")"
+	assert_eq "task_finish: a torn down once, b torn down by the session end; nothing is left" \
+		"teardown a|teardown b|no" "$(grep '^teardown' "$TT/log" | tr '\n' '|' | sed 's/|$//')|$(tt_exists "$TT/state")"
+	tt_new
+	tt_mk_task a
+	printf '\n' >"$TT/in"
+	tt_eval $'task_session_start
+task_run "$TT_B/alpha/a.q" || true
+rc=0; task_finish || rc=$?; echo "finish=$rc left=${#TASK_STARTED_IDS[@]}"
+task_session_end || true' T_FAIL_TEARDOWN=a
+	assert_eq "task_finish: a teardown that fails keeps the task on the list, and the session end tries again" \
+		"finish=1 left=1|2|yes" \
+		"$(grep '^finish=' "$TT/stdout")|$(grep -c '^teardown a' "$TT/log" || true)|$(tt_err_has 'tries again when it ends')"
+	tt_new
+	tt_mk_task a
+	tt_mk_task b
+	rm "$TT/bank/alpha/b.d/check.sh"
+	printf '\n' >"$TT/in"
+	tt_eval $'task_session_start
+task_run "$TT_B/alpha/a.q" || true
+task_finish
+task_run "$TT_B/alpha/b.q" || true
+task_finish; echo "finish=$?"
+task_finish; echo "again=$?"
+task_session_end'
+	assert_eq "task_finish: after a task that never got on the list, and a second time, it does nothing" \
+		"finish=0|again=0|1" "$(grep '^finish=' "$TT/stdout")|$(grep '^again=' "$TT/stdout")|$(grep -c '^teardown' "$TT/log" || true)"
 }
 
 # ---------------------------------------------------------------------------
@@ -2783,6 +2861,8 @@ test_manifest_ownership_and_mode_checked
 test_session_start_refuses_untrusted_existing_manifest
 test_non_ascii_paths_refused
 test_run_int_during_final_teardown_is_ignored
+test_run_task_finish_after_verdict
+test_task_finish_tears_down_now
 test_recover_stale_dead_session
 test_recover_stale_leaves_live_and_own_sessions
 test_recover_stale_refuses_untrusted_and_unknown
