@@ -806,6 +806,11 @@ STUB_LOG=$TMP/stub.log
 RUN_N=0
 RES=
 
+# The runner warns before the first task on anything but Ubuntu 24.04; the runs
+# here read this stand-in for /etc/os-release unless a test says otherwise.
+OS_2404=$TMP/os-release-2404
+printf 'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n' >"$OS_2404"
+
 cat >"$STUB_TASK_LIB" <<'STUB'
 task_session_start() { printf 'start\n' >>"$STUB_LOG"; }
 task_session_end() { printf 'end\n' >>"$STUB_LOG"; }
@@ -822,7 +827,7 @@ run_exam() {
 	RES=${RUN_RES:-$TMP/run-$RUN_N}
 	: >"$STUB_LOG"
 	(
-		export EXAM_BANK=$BANK EXAM_RESULTS=$RES EXAM_UNAME=Linux EXAM_TASK_LIB=$STUB_TASK_LIB STUB_LOG
+		export EXAM_BANK=$BANK EXAM_RESULTS=$RES EXAM_UNAME=Linux EXAM_TASK_LIB=$STUB_TASK_LIB STUB_LOG EXAM_OS_RELEASE=$OS_2404
 		unset EXAM_FAKE_ROOT STUB_TASK_RC
 		while [[ ${1:-} == [A-Z]*=* ]]; do
 			printf -v "${1%%=*}" '%s' "${1#*=}"
@@ -1120,6 +1125,20 @@ test_run_task_result_mapping() {
 	assert_eq "open: a task shows PASS, its why and its links" \
 		"yes|yes|yes" \
 		"$(r_has 'PASS')|$(r_has 'why: A fixture task has no answer; its check script is the answer.')|$(r_has 'Learn more: man chmod(1)')"
+}
+
+test_run_warns_on_untested_os() {
+	local f=$TMP/os-release-2604
+	printf 'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="26.04"\n' >"$f"
+	run_exam $'\n' EXAM_OS_RELEASE="$f" --topics alpha --type task --seed 1
+	assert_eq "Ubuntu 26.04: one warning, before the first task, naming 24.04 and sudo-rs" \
+		"1|yes" "$(grep -c 'tested on Ubuntu 24.04' "$TMP/run.err" || true)|$(r_err_has 'sudo-rs')"
+	run_exam $'\n' EXAM_OS_RELEASE="$TMP/no-such-os-release" --topics alpha --type task --seed 1
+	assert_eq "no /etc/os-release: the same warning" "yes" "$(r_err_has 'tested on Ubuntu 24.04')"
+	run_exam $'\n' --topics alpha --type task --seed 1
+	assert_eq "Ubuntu 24.04: no warning" "no" "$(r_err_has 'tested on Ubuntu 24.04')"
+	run_exam $'3\na\n3\na\n3\na\n' EXAM_OS_RELEASE="$f" --topics alpha --type mc --seed 1
+	assert_eq "no hands-on task drawn: no warning" "no" "$(r_err_has 'tested on Ubuntu 24.04')"
 }
 
 test_run_task_without_runtime_stub() {
@@ -3010,6 +3029,7 @@ test_run_refuses_root
 test_run_task_skipped_without_linux_or_pkg
 test_run_task_result_mapping
 test_run_task_without_runtime_stub
+test_run_warns_on_untested_os
 test_run_empty_pool_exit_2
 test_run_defaults_per_mode
 test_run_default_seed_is_printed

@@ -14,7 +14,8 @@ covered it. **`new`**: they did not, yet, so it shows you where to grow next. Th
 
 ## Taking it
 
-Run everything from the repo root.
+Run everything from the repo root. First run? Try `exam/exam.sh --scope taught`: most of the bank
+is `new` on purpose, and the `taught` questions are the ones the labs prepared you for.
 
 ```bash
 exam/exam.sh --mode open              # alone, notes allowed, feedback after every answer
@@ -107,6 +108,9 @@ gh pr create --fill        # or open it in the browser
 
 ## Hands-on tasks
 
+Tested on Ubuntu 24.04. Anywhere else the exam warns before the first task: the tasks may behave
+differently (newer Ubuntu releases ship `sudo-rs` in place of `sudo`, for example).
+
 A task plants something broken, tells you what is wrong, and waits. Open a second terminal to do the
 work; the exam waits in the first. When you press Enter it runs **one** check, which tests that the
 thing **works**, so there is no number to edit your way past it. What it touches:
@@ -156,6 +160,12 @@ sudo cat /var/lib/llwl-exam/session-<number>.manifest   # the first word of each
 sudo env EXAM_STATE_DIR=/var/lib/llwl-exam EXAM_MANIFEST=/var/lib/llwl-exam/session-<number>.manifest \
   EXAM_TASK_ID=<id> bash exam/bank/<topic>/<id>.d/teardown.sh
 ```
+
+If the machine stops in **emergency mode** at boot after an exam (an `/etc/fstab` line from
+`sto-t01` was left behind, for a disk that does not exist). **This recovery has not been tested.**
+At the GRUB menu, press `e` on the Ubuntu entry, add `fstab=no rw` to the end of the line that starts
+with `linux`, and press Ctrl-X to boot once without `/etc/fstab`. Log in, run `exam/exam.sh cleanup`
+from the repo, then reboot.
 
 ### What a task needs
 

@@ -14,7 +14,8 @@
 #
 # Test seams (environment): EXAM_BANK and EXAM_RESULTS move the question bank
 # and the results directory; EXAM_UNAME stands in for `uname -s`; EXAM_TASK_LIB
-# names the hands-on task runtime to source; EXAM_FAKE_ROOT=1 pretends to be root.
+# names the hands-on task runtime to source; EXAM_FAKE_ROOT=1 pretends to be root;
+# EXAM_OS_RELEASE stands in for /etc/os-release.
 
 set -euo pipefail
 
@@ -413,10 +414,23 @@ show_verdict() {
 	fi
 }
 
+# warn_untested_os -- before the first task: the tasks were tested on Ubuntu
+# 24.04 only, and say so anywhere else.
+warn_untested_os() {
+	local f=${EXAM_OS_RELEASE:-/etc/os-release} id="" ver=""
+	if [[ -r $f ]]; then
+		id=$(sed -n 's/^ID=//p' "$f" | tr -d '"' | sed -n 1p)
+		ver=$(sed -n 's/^VERSION_ID=//p' "$f" | tr -d '"' | sed -n 1p)
+	fi
+	[[ $id == ubuntu && $ver == 24.04 ]] && return 0
+	warn "tested on Ubuntu 24.04; hands-on tasks may behave differently here (for example newer Ubuntu ships sudo-rs)"
+}
+
 ask_task() {
 	local rc=0 result verdict
 	if ((!TASK_STARTED)); then
 		TASK_STARTED=1
+		warn_untested_os
 		if ! task_session_start; then TASK_BROKEN=1; fi
 	fi
 	if ((TASK_BROKEN)); then
