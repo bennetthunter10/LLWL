@@ -722,14 +722,15 @@ test_report_two_scores_independent() {
 	before=$(report_line "$f" taught)
 	assert_eq "report: taught score counts mc and task rows (3 of 4 right) as N/M and a percentage" \
 		"taught: 3/4 (75%)" "$before"
-	assert_eq "report: new score is its own line" "new: 1/1 (100%)" "$(report_line "$f" new)"
+	assert_eq "report: new score is its own line, labelled as where to grow next" \
+		"new: 1/1 (100%) - here is where to grow next" "$(report_line "$f" new)"
 	result_append "$f" fx-mc-4 mc new wrong 3 b
 	result_append "$f" fx-t-2 task new unanswered - -
 	assert_eq "report: a new-scope miss leaves the taught line exactly as it was" \
 		"$before" "$(report_line "$f" taught)"
-	assert_eq "report: and lowers only the new line (1 of 3)" "new: 1/3 (33%)" "$(report_line "$f" new)"
+	assert_eq "report: and lowers only the new line (1 of 3)" "new: 1/3 (33%) - here is where to grow next" "$(report_line "$f" new)"
 	assert_eq "report: skipped rows are left out of both totals" \
-		"$before|new: 1/3 (33%)" \
+		"$before|new: 1/3 (33%) - here is where to grow next" \
 		"$(result_append "$f" fx-mc-6 mc new skipped - -; result_append "$f" fx-mc-1 mc taught skipped - -; report_line "$f" taught)|$(report_line "$f" new)"
 	assert_eq "report: by topic and by difficulty list N/M per group" \
 		"alpha: 3/4|beta: 1/3" \
@@ -752,11 +753,11 @@ test_report_calibration() {
 	result_append "$f" fx-mc-2 mc new correct 2 a
 	result_append "$f" fx-t-1 task taught correct - -
 	result_append "$f" ghost-1 mc taught wrong 3 a
-	assert_eq "report: calibration has exactly the three counts (conf 3 wrong, conf 1 right, conf 3 right)" \
-		"confidently wrong: 2|lucky guesses: 2|solid: 2" \
+	assert_eq "report: calibration is a confidence x right/wrong table for multiple choice, then the three counts (conf 3 wrong, conf 1 right, conf 3 right)" \
+		"confidence   right wrong|1 (guess)        2     0|2                1     1|3 (sure)         2     2|confidently wrong: 2|lucky guesses: 2|solid: 2" \
 		"$(report_summary "$f" "$BANK" | sed -n '/^calibration:/,$p' | sed 1d | grep -v '^$' | tr '\n' '|' | sed 's/|$//')"
 	assert_eq "report: calibration counts multiple choice only (the task row adds nothing)" \
-		"confidently wrong: 0|lucky guesses: 0|solid: 0" \
+		"confidence   right wrong|1 (guess)        0     0|2                0     0|3 (sure)         0     0|confidently wrong: 0|lucky guesses: 0|solid: 0" \
 		"$(f=$(mk_results "$TMP/rep-cal2"); result_append "$f" fx-t-1 task taught correct - -; report_summary "$f" "$BANK" | sed -n '/^calibration:/,$p' | sed 1d | grep -v '^$' | tr '\n' '|' | sed 's/|$//')"
 }
 
@@ -772,6 +773,9 @@ test_report_written_unscored() {
 	assert_eq "report: and never touch the scores or the topic and difficulty totals" \
 		"taught: 1/1 (100%)|new: no questions|alpha: 1/1|1: 1/1" \
 		"$(report_summary "$f" "$BANK" | grep -E '^(taught|new|alpha|1):' | tr '\n' '|' | sed 's/|$//')"
+	assert_eq "report: written questions only: by topic and by difficulty say there is nothing scored" \
+		"no scored questions|no scored questions" \
+		"$(f=$(mk_results "$TMP/rep-wonly"); result_append "$f" fx-w-1 written taught asked-pass - -; report_summary "$f" "$BANK" | sed -n '/^by topic:/,/^calibration:/p' | grep -v ':$' | grep -v '^$' | tr '\n' '|' | sed 's/|$//')"
 	assert_eq "report: a results file with no data rows says 'no questions' for both scores" \
 		"taught: no questions|new: no questions|written: 0 asked, 0 passed, 0 to discuss" \
 		"$(report_summary "$(mk_results "$TMP/rep-empty")" "$BANK" | grep -E '^(taught|new|written):' | tr '\n' '|' | sed 's/|$//')"
@@ -1094,13 +1098,13 @@ test_run_task_skipped_without_linux_or_pkg() {
 		"0|yes|1|0" \
 		"$(r_rc)|$(r_has 'hands-on tasks need Linux, skipping them')|$(r_count '^hands-on tasks need Linux')|$(grep -c . "$STUB_LOG" || true)"
 	assert_eq "not Linux: only the three multiple choice questions were drawn" \
-		"yes" "$(r_has 'questions: 3 (up to 4 hands-on tasks)')"
+		"yes" "$(r_has 'questions: 3')"
 	run_exam "" EXAM_UNAME=Darwin --type task
 	assert_eq "not Linux: asking for only tasks is a usage error" \
 		"2|yes" "$(r_rc)|$(r_err_has 'need Linux')"
 	run_exam "" --topics beta --seed 1
 	assert_eq "a task whose package is missing is skipped with the reason named" \
-		"yes|yes" "$(r_has 'questions: 3 (up to 4 hands-on tasks)')|$(r_err_has 'skipped (needs llwl-no-such-package): fx-t-2')"
+		"yes|yes" "$(r_has 'questions: 3')|$(r_err_has 'skipped (needs llwl-no-such-package): fx-t-2')"
 }
 
 test_run_task_result_mapping() {
@@ -1140,7 +1144,7 @@ test_run_defaults_per_mode() {
 	assert_eq "live banner: cap 2, the two written questions drawn too" "yes" "$(r_has 'questions: 9 (up to 2 hands-on tasks)')"
 	run_exam "" --count 2 --seed 77
 	assert_eq "--count overrides the count only, the seed and a minutes estimate are in the banner" \
-		"yes|yes|yes" "$(r_has 'questions: 2 (up to 4 hands-on tasks)')|$(r_has 'seed: 77')|$([[ $(r_count '^about [0-9]* minutes$') -eq 1 ]] && echo yes || echo no)"
+		"yes|yes|yes" "$(r_has 'questions: 2')|$(r_has 'seed: 77')|$([[ $(r_count '^about [0-9]* minutes$') -eq 1 ]] && echo yes || echo no)"
 	run_exam "" --seed 12 --topics alpha --type mc
 	assert_eq "the minutes estimate is 1 per multiple choice" "yes" "$(r_has 'about 3 minutes')"
 }
@@ -1181,7 +1185,7 @@ test_run_missed_replays_history() {
 	result_append "$a" fx-mc-4 mc new correct 3 a
 	RUN_RES=$hist run_exam $'3\nb\n' --missed --seed 5
 	assert_eq "--missed draws only the missed question and records the retry as a new file" \
-		"0|yes|fx-mc-5 correct 3 b" "$(r_rc)|$(r_has 'questions: 1 (up to 4 hands-on tasks)')|$(r_rows_joined)"
+		"0|yes|fx-mc-5 correct 3 b" "$(r_rc)|$(r_has 'questions: 1')|$(r_rows_joined)"
 }
 
 mk_review_history() {

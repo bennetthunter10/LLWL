@@ -76,17 +76,19 @@ counts as `unanswered`.
 ## Reading the report
 
 At the end you get a report (also saved, see below). From the top:
-- **score by scope**: `taught` and `new` as two separate scores, plus a `written` line (asked,
-  passed, to discuss; written questions are never scored).
+- **score by scope**: `taught` and `new` as two separate scores (the `new` line is marked "here is
+  where to grow next"), plus a `written` line (asked, passed, to discuss; written questions are
+  never scored).
 - **by topic** and **by difficulty**: right out of total, so the weak spots show up.
-- **calibration**: how well your confidence matched reality, as three counts.
+- **calibration**: how well your confidence matched reality. First a table: for each confidence
+  (1, 2, 3), how many answers were right and how many wrong. Then three counts pulled out of it:
   - `confidently wrong`: you said 3 and were wrong. **The one to talk about**: a belief that needs
     replacing, and the review shows what makes each wrong answer tempting.
   - `lucky guesses`: you said 1 and were right. Right, but not yet yours.
   - `solid`: you said 3 and were right.
 
-  A confidence of 2 is counted nowhere, and only multiple-choice questions count toward
-  calibration. Skipped tasks (see below) are left out of every total.
+  A confidence of 2 shows up in the table only. Only multiple-choice questions you answered count
+  toward calibration. Skipped tasks (see below) are left out of every total.
 
 ## Where results go
 

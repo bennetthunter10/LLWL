@@ -454,6 +454,9 @@ bank_lookup() {
 # is no longer there is ignored entirely. Only mc and task rows with a result of
 # correct, wrong or unanswered are scored; skipped rows are left out of every
 # total; written questions are counted on their own line and never scored.
+# Calibration is multiple choice only: a table of confidence (1, 2, 3) against
+# right and wrong for the questions answered, then the three counts that matter
+# most (confidently wrong, lucky guesses, solid).
 report_summary() {
 	local tsv=$1 lookup
 	if [[ ! -f $tsv ]]; then
@@ -505,23 +508,32 @@ report_summary() {
 				if (conf == 3 && result == "wrong") confwrong++
 				if (conf == 1 && result == "correct") lucky++
 				if (conf == 3 && result == "correct") solid++
+				if (result == "correct") cright[conf]++
+				if (result == "wrong") cwrong[conf]++
 			}
 		}
 		END {
 			print "score by scope:"
 			line("taught", right["taught"], total["taught"])
-			line("new", right["new"], total["new"])
+			if (total["new"] == 0) line("new", 0, 0)
+			else printf "new: %d/%d (%d%%) - here is where to grow next\n", right["new"], total["new"], pct(right["new"], total["new"])
 			printf "written: %d asked, %d passed, %d to discuss\n", asked, passed, discuss
 			print ""
 			print "by topic:"
 			count = keys(tt, order)
+			if (count == 0) print "no scored questions"
 			for (i = 1; i <= count; i++) printf "%s: %d/%d\n", order[i], tr[order[i]], tt[order[i]]
 			print ""
 			print "by difficulty:"
 			count = keys(dt, order)
+			if (count == 0) print "no scored questions"
 			for (i = 1; i <= count; i++) printf "%s: %d/%d\n", order[i], dr[order[i]], dt[order[i]]
 			print ""
 			print "calibration:"
+			printf "%-12s %5s %5s\n", "confidence", "right", "wrong"
+			printf "%-12s %5d %5d\n", "1 (guess)", cright[1], cwrong[1]
+			printf "%-12s %5d %5d\n", "2", cright[2], cwrong[2]
+			printf "%-12s %5d %5d\n", "3 (sure)", cright[3], cwrong[3]
 			printf "confidently wrong: %d\n", confwrong
 			printf "lucky guesses: %d\n", lucky
 			printf "solid: %d\n", solid

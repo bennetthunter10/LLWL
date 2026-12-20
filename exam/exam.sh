@@ -686,7 +686,12 @@ main() {
 
 	printf 'mode: %s\n' "$MODE"
 	printf 'seed: %s\n' "$SEED"
-	printf 'questions: %d (up to %d hands-on tasks)\n' "${#QS[@]}" "$TASK_CAP"
+	# The cap is only worth naming when the draw holds a task at all.
+	if [[ -n $(for line in "${QS[@]}"; do [[ $(q_field "$line" type) != task ]] || echo t; done) ]]; then
+		printf 'questions: %d (up to %d hands-on tasks)\n' "${#QS[@]}" "$TASK_CAP"
+	else
+		printf 'questions: %d\n' "${#QS[@]}"
+	fi
 	printf 'about %d minutes\n' "$(estimate_minutes "${QS[@]}")"
 	printf 'results: %s\n' "$TSV"
 	if ((NO_TASKS)); then info "hands-on tasks need Linux, skipping them"; fi
